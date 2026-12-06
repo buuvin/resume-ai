@@ -193,26 +193,15 @@ def _read_resume_text() -> str:
         return asyncio.run(extract_upload_text(upload))
 
 
-def _build_resume_evidence(resume_text: str) -> dict[str, list[str]]:
-    from app.services.analysis import (
-        _flatten_entities,
-        extract_domain_entities,
-        preprocess_for_semantic_extraction,
-    )
-    from app.services.embeddings import (
-        embed_document,
-        extract_evidence_lines,
-        extract_keyphrases,
-    )
+def _build_evidence_pool(resume_text: str) -> object:
+    """Pool of enriched bullets + gated section lines (Phase 4R)."""
+    from app.services.analysis import build_evidence_pool
+    from app.services.embeddings import extract_evidence_lines
 
-    extraction_text = preprocess_for_semantic_extraction(resume_text)
-    embedded = embed_document(extraction_text)
-    keyphrases = extract_keyphrases(extraction_text, embedded_document=embedded)
-    entities = _flatten_entities(extract_domain_entities(extraction_text))
     bullets = extract_evidence_lines(resume_text, {"experience", "projects"})[
         "bulletpoints"
     ]
-    return {"ner": entities, "keybert": keyphrases, "bulletpoints": bullets}
+    return build_evidence_pool(resume_text, bullets)
 
 
 def _slot_bests(
@@ -282,7 +271,7 @@ def main() -> int:
 
     cases = _load_cases()
     resume_text = _read_resume_text()
-    resume_evidence = _build_resume_evidence(resume_text)
+    evidence_pool = _build_evidence_pool(resume_text)
 
     # (case_id, requirement) -> arm -> score
     scores: dict[tuple[str, str], dict[str, float]] = {}
@@ -294,7 +283,7 @@ def main() -> int:
 
     for case in cases:
         evidence = alignment_machine(
-            resume_evidence,
+            evidence_pool,
             case["expected_requirements"],
             requirement_subrequirements=decompose_requirements(
                 case["expected_requirements"]

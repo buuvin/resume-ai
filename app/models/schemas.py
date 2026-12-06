@@ -45,10 +45,25 @@ class AnalysisResult(BaseModel):
     resume_title_lines: list[str] = Field(default_factory=list)
     preferred_requirements: list[RequirementItem] = Field(default_factory=list)
 
+class ImprovementAction(BaseModel):
+    """One ranked, deterministic recommended change (Phase 4)."""
+
+    action: Literal[
+        "add_evidence", "strengthen", "reword", "remove", "reinforce"
+    ]
+    requirement: str
+    reason: str
+    cited_evidence: list[str] = Field(default_factory=list)
+    target_section: str = ""
+    severity: float
+    weight: float
+
+
 class ImprovementResult(BaseModel):
     rewritten_summary: str = ""
     rewritten_bullets: list[str] = []
     explanations: list[str] = []
+    actions: list[ImprovementAction] = Field(default_factory=list)
 
 class AnalyzeResponse(BaseModel):
     analysis: AnalysisResult

@@ -74,6 +74,7 @@ def build_response(resume_text: str, job_description_text: str, supplemental_tex
             RequirementItem(text=item.text, weight=item.weight)
             for item in extracted.preferred
         ],
+        resume_raw=resume_text,
     )
     write_alignment_evidence(analysis.alignment_evidence)
     write_resume_evidence(

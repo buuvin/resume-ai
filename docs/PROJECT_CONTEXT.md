@@ -244,7 +244,8 @@ requirement with partial evidence.
 > **Current status: stubbed.** `app/routes/analyze.py` currently produces a single
 > template string naming the top three missing skills, plus a placeholder explanation.
 > `ImprovementResult.rewritten_bullets` is always empty. Rebuilding this layer is
-> Phase 4 of the MVP plan — the next step. The Phase 3 extractor already surfaces
+> **Phase 5** of the MVP plan (the Phase 4R pivot deferred all action-related work —
+> see `CURRENT_GOALS.md`). The Phase 3 extractor already surfaces
 > required and preferred requirement groups with stored weights
 > (`AnalysisResult.preferred_requirements`), which this layer will consume.
 

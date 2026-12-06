@@ -9,9 +9,10 @@ Read this file for what is true *today*.
 
 ---
 
-## Immediate next steps — Phase 4
+## Immediate next steps — Phase 5
 
-**Do this next. Phases 0, 1, 2, 2.5 and 3 are complete and committed.**
+**Phase 0, 1, 2, 2.5, 3 are complete and committed. Phase 4R (the pivot below) is
+complete but uncommitted.**
 
 Phase 0 (`b014ec8`) unblocked the build. Phase 1 (`1ba0f94`, `68d999e`) fixed the
 resume evidence pool. Phase 2 rebuilt the alignment machine (per-source similarity
@@ -19,6 +20,54 @@ matrices, NER restored, emission floor, cross-source de-duplication,
 mean-over-sub-requirements scoring). Phase 2.5 calibrated the floor per source.
 Phase 3 landed the job-description requirement extractor — the product path now
 produces evidence for **all five fixtures** (previously 4 of 5 returned zero rows).
+
+### Phase 4R — retrieval pivot (2026-12-04, uncommitted)
+
+**The all-pairs alignment machine was scrapped** (the unpushed `f9a9e83` Phase 4
+commit was reset away, not reverted). Rationale: evidence collection and
+all-pairs ranking optimised for matching *strings*, not for retrieving *citable
+evidence*, and the action layer built on top of it would have inherited that.
+The pivot keeps only Phase 4's schema task (`ImprovementAction`,
+`ImprovementResult.actions`) and re-opens everything action-related as Phase 5.
+
+What the machine does now (evidence-first retrieval, recall only — judging
+strength is Phase 5's job):
+
+1. Required/preferred extraction unchanged (Phase 3).
+2. Requirements decompose via KeyBERT/NER; the **general requirement embedding**
+   is stored as an extra hook (`build_requirement_hooks`).
+3. Resume evidence is collected per bullet/section line with embeddings +
+   KeyBERT + NER into an `EvidencePool` (`build_evidence_pool`); education and
+   certification lines join only for requirements passing
+   `requires_education_evidence` (`bachelors`/`masters`/`degree`/`certification`/
+   `certified`).
+4. Sub-requirement hooks retrieve candidates through three gates: NER exact
+   (norm/synonym) → KeyBERT exact → cosine (unit↔hook, phrase↔hook). Exact
+   matches score 1.0; ties break on `GATE_PRIORITY = ("ner", "keybert",
+   "bulletpoints")` (replaces `SOURCE_PRIORITY`). Per-gate `EMISSION_FLOORS`
+   and the cap `k=10` are unchanged.
+5. **Only bullets (and gated section lines) are citable** — standalone resume
+   KeyBERT/NER phrases are dropped as evidence.
+6. Scoring/classification stays byte-for-byte C3 (0.70/0.45 thresholds),
+   provisional until Phase 5.
+
+**Measured drift (demo, 5 fixtures, pre-pivot C3 → post-pivot):**
+
+| case | rows | score | matched/under/missing |
+| --- | --- | --- | --- |
+| `genai_engineer_python` | 19 → 26 | 0.49 → 0.53 | 1/0/2 → 0/0/2 |
+| `data_scientist_altera` | 50 → 66 | 0.34 → 0.47 | 0/3/4 → 0/5/2 |
+| `ai_engineer_memverge` | 62 → 73 | 0.21 → 0.47 | 1/1/9 → 1/5/5 |
+| `machine_learning_engineer_rzr_global` | 97 → 132 | 0.46 → 0.54 | 1/7/4 → 1/9/2 |
+| `ai_data_science_engineer_i` | 86 → 107 | 0.44 → 0.47 | 0/4/4 → 0/4/4 |
+
+Rows rise ~20–35 % (placeholders for every decomposed slot now come from the
+decomposition itself) and scores rise across the board — retrieval recall is
+higher than the old per-channel matching, so more slots are covered. C3 label
+accuracy on the 20-hand-label set moved 9/20 → 10/20 (harness:
+`scripts/score_experiment.py`); classification counts for C3 are
+matched 2 / under 25 / missing 14. **Drift is expected and accepted** — the
+pivot optimised recall, and evidence-strength judgment lands in Phase 5.
 
 ### Phase 3 — JD requirement extraction — complete (`a73af2c`, `687e8eb`)
 
@@ -124,9 +173,10 @@ ruff check .
 ```
 
 `scripts/demo.py` runs all five fixture job descriptions against the reference resume
-and prints the summary table. All five rows are non-zero since Phase 3; scores are
-0.21–0.49 under the C3 rule (see *R1 slot dilution — resolved* above), not the
-0.09–0.24 of the old all-slot mean.
+and prints the summary table. All five rows are non-zero since Phase 3; current
+scores are 0.47–0.54 under the C3 rule after the Phase 4R pivot (drift table in
+the pivot record at the top of this file), not the 0.09–0.24 of the old all-slot
+mean.
 
 ---
 
@@ -154,8 +204,9 @@ and prints the summary table. All five rows are non-zero since Phase 3; scores a
 
 ## Current repository status
 
-- Branch `main`, tracking `origin/main`. Last commit: `687e8eb`
-  *test: validate the requirement extractor against fixture ground truth*.
+- Branch `main`, tracking `origin/main`. Last commit: `ccd0b0f`
+  *feat: adopt C3 scoring to fix R1 slot dilution*. Phase 4R work is
+  uncommitted on top.
 - **Phase 0 is complete** (`b014ec8`) — test collection unblocked, `en_core_web_sm`
   pinned into the Docker image, `pyproject.toml` added, whitespace-only diffs stripped.
 - **Phase 1 is complete** (`1ba0f94`, `68d999e`) — PDF line-wrap fragments are joined
@@ -180,10 +231,10 @@ and prints the summary table. All five rows are non-zero since Phase 3; scores a
   against fixture ground truth at recall 1.000 / precision 1.000 for both groups;
   `parse_sections` hardened so bullet lines are never headings. Verified: demo 5/5
   non-zero (previously 4 of 5 at zero rows).
-- **51 tests pass** in the conda development environment.
+- **55 tests pass** in the conda development environment.
 - **The development environment is a conda env, not Docker.** See *Environment setup*.
   The Docker build is reserved for the final MVP (Phase 9).
-- The remaining substantive work is **Phase 4** — see *Immediate next steps* at the top
+- The remaining substantive work is **Phase 5** — see *Immediate next steps* at the top
   of this file. The R1 slot-dilution decision is **resolved** (C3 scoring); remaining
   open decisions are listed under *Open decisions*.
 
@@ -217,16 +268,20 @@ and prints the summary table. All five rows are non-zero since Phase 3; scores a
   against `input/job_description_cases.json`: recall/precision 1.000 for both
   groups across all five fixtures. The route feeds the required texts into
   `compare_bullet_embeddings` via `job_bullets`, and preferred surfaces as
-  `AnalysisResult.preferred_requirements` (weights stored for Phase 4).
+  `AnalysisResult.preferred_requirements` (weights stored for Phase 5).
 - **Text normalisation**: Unicode NFKC, lowercasing, punctuation stripping, abbreviation
   expansion (`ml` → *machine learning*, `aws` → *amazon web services*, …), and a small
   synonym canonicalisation map (`SYNONYMS`).
-- **Alignment machine** (`alignment_machine`): builds one cosine similarity matrix per
-  source and compares the JD side of a source only against the resume side of that
-  same source (bullets ↔ bullets, KeyBERT ↔ KeyBERT, NER ↔ NER). Rows below their
-  source's `EMISSION_FLOORS` entry (bulletpoints 0.40, keybert/ner 0.50) are never
-  emitted, evidence is de-duplicated within a requirement across sources, and every
-  sub-requirement without a surviving citation gets a placeholder row (`evidence=""`).
+- **Alignment machine** (`alignment_machine`): evidence-first retrieval (Phase 4R).
+  Each requirement's hooks (general-requirement embedding + one per KeyBERT/NER
+  sub-requirement, from `build_requirement_hooks`) query an `EvidencePool`
+  (`build_evidence_pool`: enriched bullets plus education/certification lines
+  gated by `requires_education_evidence`). A unit is a candidate through any gate —
+  NER exact → KeyBERT exact → cosine — ties broken by `GATE_PRIORITY`; rows below
+  the winning gate's `EMISSION_FLOORS` entry are never emitted, evidence is
+  de-duplicated within a requirement, each sub-requirement keeps at most 10 rows,
+  and every sub-requirement without a surviving citation gets a placeholder row
+  (`evidence=""`). Only pool strings are citable.
 - **Scoring** (`_summarize_alignment`): best alignment per sub-requirement → mean
   across *all* of a requirement's sub-requirements (uncovered ones count as `0.0`) →
   `matched` (≥ 0.70), `underrepresented` (0.45–0.70), `missing` (< 0.45);
@@ -250,7 +305,7 @@ and prints the summary table. All five rows are non-zero since Phase 3; scores a
 | `/health` | GET | — | `{"status": "ok"}` |
 | `/analyze` | POST | JSON `AnalyzeRequest` | implemented |
 | `/analyze-upload` | POST | multipart form (text and/or files) | implemented |
-| `/optimize` | POST | — | **planned** (Phase 4/5) |
+| `/optimize` | POST | — | **planned** (Phase 5) |
 
 `AnalyzeRequest` = `resume_text`, `job_description_text`, optional `supplemental_text`.
 `AnalyzeResponse` = `{ analysis: AnalysisResult, improvements: ImprovementResult }`.
@@ -264,12 +319,13 @@ chips, KeyBERT phrases, domain entities, and a stub improvement summary.
 
 ### Tests
 
-Five modules, 51 tests, covering the endpoint, upload ingestion, section parsing,
+Five modules, 55 tests, covering the endpoint, upload ingestion, section parsing,
 heading/subheader preprocessing, embeddings, KeyBERT wiring, bullet joining, normalisation,
-alignment-machine behaviour, a fixture-driven run over all five job descriptions, and the
+alignment-machine retrieval (gates, floors, cap, education gate, dedup), a fixture-driven
+run over all five job descriptions, and the
 requirement extractor's recall/precision against that same fixture's ground truth.
 
-> All 51 tests pass as of the C3 scoring change (verified 2026-11-26).
+> All 55 tests pass as of the Phase 4R retrieval pivot (verified 2026-12-04).
 
 ---
 
@@ -420,6 +476,12 @@ anything outside the taxonomy.
 
 ## Design spec: the alignment machine
 
+> **⚠️ Superseded by the Phase 4R retrieval pivot** (see the pivot record at the
+> top of this file). The all-pairs, per-source method below is historical; the
+> machine now retrieves from an evidence pool through NER/KeyBERT/cosine gates
+> with `GATE_PRIORITY`. The `AlignmentEvidence` output contract, the invariants
+> and the C3 scoring rule are unchanged and still authoritative.
+
 **✅ Implemented in Phase 2** (`dcfc255`). This is the design as stated; the code now
 matches it, with one later amendment: the scoring rule was replaced by the C3 rule
 (see *R1 slot dilution — resolved* at the top) — `mean(covered) × coverage^0.3`
@@ -568,7 +630,7 @@ Ordered by dependency. Phases 0–3 make the pipeline *correct*; 4–6 make it *
       extractor returns both groups; alignment consumes **required only** (aligning
       preferred too would double slot counts and worsen the R1 dilution); preferred
       surfaces as `AnalysisResult.preferred_requirements`; weights are stored data —
-      consuming them in scoring is Phase 4.*
+      consuming them in scoring is Phase 5.*
 - [x] Wire the route: required lines feed `compare_bullet_embeddings` through the
       optional `job_bullets` parameter so alignment and the similarity matrix see
       identical strings; `job_section_names={"requirements"}` dropped from
@@ -579,18 +641,27 @@ Ordered by dependency. Phases 0–3 make the pipeline *correct*; 4–6 make it *
       precision ≥ 0.90.* The fixture test's ground-truth injection stays untouched
       (analysis/extraction isolation).
 
-### Phase 4 — Optimization layer (~3 h)
+### Phase 4 — complete except actions (schema only)
 
-- [ ] New `app/services/optimization.py` with deterministic, rule-based logic.
-- [ ] Produce ranked `ImprovementAction`s: `add_evidence`, `strengthen`, `reword`,
-      `remove`, `reinforce`.
-- [ ] Prioritise required over preferred; weight by gap severity.
+- [x] `ImprovementAction` model + `ImprovementResult.actions` field in
+      `app/models/schemas.py`.
+- The rest of the old Phase 4 plan (rule-based action generation, gap severity,
+      target sections) was **scrapped by the Phase 4R pivot** — see the pivot
+      record at the top of this file. Evidence strength judgment and ranked
+      actions are Phase 5's.
+
+### Phase 5 — Action layer + LLM refinement (no API key required)
+
+- [ ] Evidence-strength judgment over the retrieval candidates (which retrieved
+      rows actually count as present evidence — the pivot deliberately left this
+      open).
+- [ ] Ranked `ImprovementAction`s: `add_evidence`, `strengthen`, `reword`,
+      `remove`, `reinforce`; required over preferred; weighted by gap severity.
+      Populate `ImprovementResult.actions`, replacing the current string template.
 - [ ] Each action carries the requirement, the reason, the cited evidence, and a
       suggested target section.
-- [ ] Populate `ImprovementResult.actions`, replacing the current string template.
-
-### Phase 5 — LLM refinement, no API key required (~2 h)
-
+- [ ] Decide preferred-requirement handling (method A is up in the air — see
+      *Open decisions*).
 - [ ] New `app/services/refinement.py` with a `RefinementProvider` interface.
 - [ ] `OpenAIProvider` — used only when `OPENAI_API_KEY` is set; strict prompt that
       forbids introducing unsupported experience.
@@ -757,13 +828,16 @@ decisions (root `Dockerfile` vs `.devcontainer/`, non-root user, verification).
 2. **Preferred requirements** — score them at a lower weight (extractor stores 0.5), or
    exclude them from the score and surface them only in the optimization queue? Each
    fixture has 1–22 `expected_preferred` entries, so this materially changes the
-   headline number. *Current assumption: lower weight; consumption is Phase 4.*
+   headline number. *Current assumption: lower weight; consumption is Phase 5.*
    **✅ extraction half resolved in Phase 3** — both groups are extracted and validated.
 3. **Supplemental text** — currently extracted for entities and keyphrases but never
    enters the alignment. Either feed it in as a separate, flagged evidence source, or
    document it as analysis-only context.
-4. **Resume evidence sources** — `ner`, `keybert`, `bulletpoints` are the channels.
-   Confirm whether job-title/company lines deserve their own source.
+4. ~~**Resume evidence sources**~~ — **✅ superseded by the Phase 4R pivot.** Evidence
+   is no longer channel-partitioned: the pool holds enriched bullets/gated section
+   lines, and `source` records which retrieval gate won (`ner`/`keybert`/
+   `bulletpoints`). Title/company lines remain candidates only as part of their
+   containing bullet.
 
 **Resolved:** evidence-floor value — the single `0.45` constant was replaced by
 per-source `EMISSION_FLOORS` (`bulletpoints 0.40`, `keybert/ner 0.50`) in Phase 2.5.

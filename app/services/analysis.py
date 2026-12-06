@@ -1,6 +1,7 @@
 import json
 import re
 import unicodedata
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -133,9 +134,13 @@ COVERAGE_ALPHA = 0.3
 # phrases and NER entities reach 0.7-1.0 (measured across the five
 # fixture cases in input/job_description_cases.json).
 EMISSION_FLOORS = {"bulletpoints": 0.40, "keybert": 0.50, "ner": 0.50}
-# Fixed tie-break order when two sources cite the same evidence string at
-# the same alignment. The requirement channel wins, then KeyBERT, then NER.
-SOURCE_PRIORITY = ("bulletpoints", "keybert", "ner")
+# Gate priority for the retrieval machine (Phase 4R, step 4): an exact
+# NER entity match outranks an exact KeyBERT match, which outranks pure
+# whole-unit cosine. Ties on equal alignment resolve in this order.
+# Replaces the old per-channel SOURCE_PRIORITY tie-break ("requirement
+# channel first"): evidence is now always a bullet/education line, and
+# an AlignmentEvidence row's ``source`` records which gate won.
+GATE_PRIORITY = ("ner", "keybert", "bulletpoints")
 ALIGNMENT_EVIDENCE_OUTPUT = (
     Path(__file__).resolve().parents[2] / "output" / "alignment_evidence.json"
 )
@@ -376,115 +381,470 @@ def decompose_requirements(
     return decomposed
 
 
-def alignment_machine(
-    resume_evidence: dict[str, list[str]],
-    requirements: list[str],
-    max_evidence_per_requirement: int = 10,
-    requirement_subrequirements: dict[str, dict[str, list[str]]] | None = None,
-) -> list[AlignmentEvidence]:
-    """Rank resume evidence against decomposed requirements, per source.
+# The decomposition sources a requirement's sub-requirement hooks come
+# from (the bullet channel is not decomposed — the general-requirement
+# hook covers it, since a JD bullet's sub-requirement is itself).
+DECOMPOSITION_SOURCES = ("keybert", "ner")
 
-    Every source is only ever compared within itself: JD bullets against
-    resume bullets, JD KeyBERT phrases against resume KeyBERT phrases, JD
-    NER entities against resume NER entities. Rows below their source's
-    ``EMISSION_FLOORS`` entry are never emitted, evidence is
-    de-duplicated within a requirement across sources so one resume
-    sentence cannot be cited twice, and each sub-requirement that ends up
-    with no cited evidence gets a placeholder row (``evidence=""``) so
-    scoring can count it as ``0.0``.
+
+@dataclass(frozen=True)
+class SubRequirementHook:
+    """One sub-requirement of a requirement, with its stored embedding."""
+
+    source: str  # "keybert" | "ner"
+    text: str
+    embedding: list[float]
+
+
+@dataclass(frozen=True)
+class RequirementHooks:
+    """Retrieval hooks for one requirement (Phase 4R, step 2).
+
+    ``general_embedding`` embeds the full requirement line; each entry
+    in ``sub_requirements`` embeds one KeyBERT phrase or NER entity of
+    the requirement (falling back to the requirement itself when the
+    requirement has no decomposition). Retrieval (task 4) queries the
+    resume evidence pool with both granularities; the keybert/ner texts
+    also feed the exact-match gates.
     """
-    unknown_sources = set(resume_evidence) - set(SOURCE_PRIORITY)
-    if unknown_sources:
-        raise ValueError("resume_evidence contains an unknown source")
 
+    requirement: str
+    general_embedding: list[float]
+    sub_requirements: list[SubRequirementHook]
+
+    @property
+    def keybert_phrases(self) -> list[str]:
+        return [
+            hook.text
+            for hook in self.sub_requirements
+            if hook.source == "keybert"
+        ]
+
+    @property
+    def ner_entities(self) -> list[str]:
+        return [
+            hook.text for hook in self.sub_requirements if hook.source == "ner"
+        ]
+
+
+def build_requirement_hooks(
+    requirements: list[str],
+    requirement_subrequirements: dict[str, dict[str, list[str]]] | None = None,
+) -> dict[str, RequirementHooks]:
+    """Embed every requirement and its sub-requirements once (step 2).
+
+    Returns ``{requirement: RequirementHooks}`` with the general
+    requirement embedding and one embedding per keybert/ner
+    sub-requirement slot. All hook strings are embedded in a single
+    ``embed_document`` pass; an empty result (embedding dependencies
+    unavailable) yields ``{}``, mirroring ``alignment_machine``'s
+    fail-soft behaviour.
+    """
     from app.services.embeddings import embed_document
 
     requirement_strings = _unique_strings(requirements)
-    if not requirement_strings or max_evidence_per_requirement < 1:
-        return []
+    if not requirement_strings:
+        return {}
 
     decomposition = requirement_subrequirements or {}
 
-    # The JD side of each source, per requirement. A missing or empty
-    # decomposition falls back to the requirement itself, which guarantees
-    # every requirement has at least the bullet channel to stand on.
+    # Same fallback rule as alignment_machine: a requirement without a
+    # decomposition (or without phrases for a source) still gets hooks —
+    # the requirement line itself.
     slots_by_requirement: dict[str, dict[str, list[str]]] = {}
     for requirement in requirement_strings:
         given = decomposition.get(requirement) or {}
         slots_by_requirement[requirement] = {
             source: _unique_strings(given.get(source)) or [requirement]
-            for source in SOURCE_PRIORITY
+            for source in DECOMPOSITION_SOURCES
         }
 
-    # Embed each source once: the union of its JD sub-requirements and its
-    # resume evidence. embed_document normalises its lines, so a dot
-    # product between the two sides is the cosine similarity.
-    jd_vectors_by_source: dict[str, dict[str, list[float]]] = {}
-    resume_by_source: dict[str, tuple[list[str], np.ndarray]] = {}
-    for source in SOURCE_PRIORITY:
-        jd_strings = _unique_strings(
-            [
-                slot
-                for requirement in requirement_strings
+    hook_texts = _unique_strings(
+        requirement_strings
+        + [
+            slot
+            for requirement in requirement_strings
+            for source in DECOMPOSITION_SOURCES
+            for slot in slots_by_requirement[requirement][source]
+        ]
+    )
+    embedded = embed_document("\n".join(hook_texts))
+    # split_document_lines keeps every non-empty line in order, so the
+    # positional zip below is safe when the counts agree.
+    if len(embedded.embeddings) != len(hook_texts):
+        return {}
+    vectors = dict(zip(hook_texts, embedded.embeddings))
+
+    return {
+        requirement: RequirementHooks(
+            requirement=requirement,
+            general_embedding=vectors[requirement],
+            sub_requirements=[
+                SubRequirementHook(
+                    source=source,
+                    text=slot,
+                    embedding=vectors[slot],
+                )
+                for source in DECOMPOSITION_SOURCES
                 for slot in slots_by_requirement[requirement][source]
-            ]
+            ],
         )
-        resume_strings = _unique_strings(resume_evidence.get(source))
-        if not jd_strings or not resume_strings:
-            continue
+        for requirement in requirement_strings
+    }
 
-        jd_document = embed_document("\n".join(jd_strings))
-        resume_document = embed_document("\n".join(resume_strings))
-        if not jd_document.embeddings or not resume_document.embeddings:
-            continue
 
-        jd_vectors_by_source[source] = dict(zip(jd_strings, jd_document.embeddings))
-        resume_by_source[source] = (
-            resume_strings,
-            np.asarray(resume_document.embeddings, dtype=float),
+# Education/certification carve-out (Phase 4R, step 5): requirements
+# that can only be answered from a non-role section must be allowed to
+# cite that section's lines. The terms are deliberately strict —
+# "bachelors"/"masters" survive punctuation stripping ("Bachelor's" ->
+# "bachelors"), and "degree" catches the generic phrasing.
+EDUCATION_GATE_TERMS = (
+    "bachelors",
+    "masters",
+    "degree",
+    "certification",
+    "certified",
+)
+
+
+def requires_education_evidence(requirement: str) -> bool:
+    """True when a requirement may cite education/certification lines.
+
+    Deterministic keyword rule: the requirement mentions an education
+    level or a certification, so role bullets can never satisfy it and
+    the education/certifications sections become a legitimate source.
+    """
+    normalized = re.sub(r"[^a-z0-9]", "", requirement.lower())
+    return any(term in normalized for term in EDUCATION_GATE_TERMS)
+
+
+@dataclass(frozen=True)
+class EvidenceUnit:
+    """One citable resume string with its stored matching features.
+
+    ``text`` is the only thing ever cited (Phase 4R, step 5); the
+    embedding, KeyBERT phrases, NER entities and their embeddings are
+    matching features for the retrieval gates (task 4), never citations
+    themselves.
+    """
+
+    text: str
+    embedding: list[float]
+    keybert_phrases: list[str]
+    ner_entities: list[str]
+    phrase_embeddings: dict[str, list[float]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class EvidencePool:
+    """The resume-side retrieval pool: bullets, plus gated section lines.
+
+    Standalone KeyBERT/NER phrases (summary, headings, orphan phrases)
+    are deliberately absent — only bullets and education/certifications
+    section lines can be retrieved as evidence.
+    """
+
+    bullets: list[EvidenceUnit]
+    education_lines: list[EvidenceUnit]
+
+
+def build_evidence_pool(
+    resume_text: str,
+    resume_bullets: list[str],
+) -> EvidencePool:
+    """Build the enriched evidence pool (Phase 4R, step 3).
+
+    Every bullet and education/certifications line gets one stored
+    embedding (single ``embed_document`` pass) plus its own KeyBERT
+    phrases and NER entities, computed once per unit. Fail-soft like
+    ``alignment_machine``: no embeddable text yields an empty pool.
+    """
+    from app.services.embeddings import (
+        EmbeddedDocument,
+        embed_document,
+        extract_evidence_lines,
+        extract_keyphrases,
+    )
+
+    bullet_texts = _unique_strings(resume_bullets)
+    education_texts = _unique_strings(
+        extract_evidence_lines(
+            resume_text, {"education", "certifications"}
+        )["bulletpoints"]
+    )
+    if not bullet_texts and not education_texts:
+        return EvidencePool(bullets=[], education_lines=[])
+
+    texts = bullet_texts + education_texts
+    embedded = embed_document("\n".join(texts))
+    if len(embedded.embeddings) != len(texts):
+        return EvidencePool(bullets=[], education_lines=[])
+    vectors = dict(zip(texts, embedded.embeddings))
+
+    def parts(text: str) -> tuple[list[str], list[str]]:
+        """KeyBERT phrases and NER entities of one unit, computed once."""
+        vector = vectors[text]
+        return (
+            _unique_strings(
+                extract_keyphrases(
+                    text,
+                    embedded_document=EmbeddedDocument(
+                        lines=[text], embeddings=[vector]
+                    ),
+                )
+            ),
+            _flatten_entities(extract_domain_entities(text)),
         )
+
+    unit_parts = {text: parts(text) for text in texts}
+
+    # Second pass: embed every distinct phrase/entity once so the
+    # retrieval gates can cosine-compare features, not just whole units.
+    phrase_texts = _unique_strings(
+        [
+            phrase
+            for keybert_phrases, ner_entities in unit_parts.values()
+            for phrase in keybert_phrases + ner_entities
+        ]
+    )
+    phrase_vectors: dict[str, list[float]] = {}
+    if phrase_texts:
+        phrase_document = embed_document("\n".join(phrase_texts))
+        if len(phrase_document.embeddings) == len(phrase_texts):
+            phrase_vectors = dict(
+                zip(phrase_texts, phrase_document.embeddings)
+            )
+
+    def unit(text: str) -> EvidenceUnit:
+        keybert_phrases, ner_entities = unit_parts[text]
+        return EvidenceUnit(
+            text=text,
+            embedding=vectors[text],
+            keybert_phrases=keybert_phrases,
+            ner_entities=ner_entities,
+            phrase_embeddings={
+                phrase: phrase_vectors[phrase]
+                for phrase in keybert_phrases + ner_entities
+                if phrase in phrase_vectors
+            },
+        )
+
+    return EvidencePool(
+        bullets=[unit(text) for text in bullet_texts],
+        education_lines=[unit(text) for text in education_texts],
+    )
+
+
+def alignment_machine(
+    pool: EvidencePool,
+    requirements: list[str],
+    max_evidence_per_requirement: int = 10,
+    requirement_subrequirements: dict[str, dict[str, list[str]]] | None = None,
+) -> list[AlignmentEvidence]:
+    """Retrieve candidate evidence per requirement (Phase 4R, step 4).
+
+    Each requirement's hooks (the general-requirement embedding plus
+    one embedding per keybert/ner sub-requirement, from
+    ``build_requirement_hooks``) query the enriched evidence pool. A
+    unit becomes a candidate through any gate, and the winning signal
+    (highest alignment; ties broken by ``GATE_PRIORITY``) decides the
+    row's ``source``:
+
+    1. ``ner`` — an exact normalised entity match (value 1.0), or the
+       best entity-to-hook cosine;
+    2. ``keybert`` — an exact normalised phrase match (value 1.0), or
+       the best phrase-to-hook cosine;
+    3. ``bulletpoints`` — the whole-unit embedding cosine.
+
+    Only signals passing their source's ``EMISSION_FLOORS`` entry
+    compete. ``education_lines`` join the pool only for requirements
+    passing ``requires_education_evidence``; standalone resume phrases
+    never appear — the pool is bullets (plus gated section lines) only,
+    so every citation is a citable string (step 5). One resume string
+    is cited at most once per requirement, each sub-requirement keeps
+    at most ``max_evidence_per_requirement`` rows, and slots left
+    without cited evidence get placeholder rows so C3 coverage still
+    sees them. Retrieval only — judging whether a candidate is strong
+    is Phase 5's job.
+    """
+    requirement_strings = _unique_strings(requirements)
+    if not requirement_strings or max_evidence_per_requirement < 1:
+        return []
+
+    decomposition = requirement_subrequirements or {}
+    hooks_by_requirement = build_requirement_hooks(
+        requirement_strings, decomposition
+    )
+
+    # Pool-wide feature arrays, built once across requirements: whole-
+    # unit embeddings, every phrase/entity embedding tagged with its
+    # owner unit and kind, and the normalised feature sets used by the
+    # exact-match gates.
+    bullets_count = len(pool.bullets)
+    all_units = pool.bullets + pool.education_lines
+    unit_matrix = (
+        np.clip(
+            np.asarray([unit.embedding for unit in all_units], dtype=float),
+            -1.0,
+            1.0,
+        )
+        if all_units
+        else np.zeros((0, 0), dtype=float)
+    )
+    phrase_vectors: list[list[float]] = []
+    phrase_owner: list[int] = []
+    phrase_is_ner: list[bool] = []
+    for index, unit in enumerate(all_units):
+        for is_ner, phrases in (
+            (True, unit.ner_entities),
+            (False, unit.keybert_phrases),
+        ):
+            for phrase in phrases:
+                vector = unit.phrase_embeddings.get(phrase)
+                if vector is not None:
+                    phrase_vectors.append(vector)
+                    phrase_owner.append(index)
+                    phrase_is_ner.append(is_ner)
+    phrase_matrix = (
+        np.clip(np.asarray(phrase_vectors, dtype=float), -1.0, 1.0)
+        if phrase_vectors
+        else np.zeros((0, 0), dtype=float)
+    )
+    phrase_owner_array = np.asarray(phrase_owner, dtype=int)
+    ner_phrase_rows = np.asarray(
+        [row for row, is_ner in enumerate(phrase_is_ner) if is_ner],
+        dtype=int,
+    )
+    keybert_phrase_rows = np.asarray(
+        [row for row, is_ner in enumerate(phrase_is_ner) if not is_ner],
+        dtype=int,
+    )
+    unit_ner_norms = [
+        {_alignment_normalize(phrase) for phrase in unit.ner_entities}
+        for unit in all_units
+    ]
+    unit_keybert_norms = [
+        {_alignment_normalize(phrase) for phrase in unit.keybert_phrases}
+        for unit in all_units
+    ]
 
     alignments: list[AlignmentEvidence] = []
     for requirement in requirement_strings:
-        # Every floor-passing row for this requirement, across sources.
-        candidates: list[AlignmentEvidence] = []
-        for source in SOURCE_PRIORITY:
-            resume_entry = resume_by_source.get(source)
-            jd_vectors = jd_vectors_by_source.get(source)
-            if resume_entry is None or jd_vectors is None:
-                continue
-            resume_strings, resume_matrix = resume_entry
-            slot_strings = slots_by_requirement[requirement][source]
-            jd_matrix = np.asarray(
-                [jd_vectors[slot] for slot in slot_strings], dtype=float
+        # Sub-requirement slots: the decomposition's keybert and ner
+        # phrases (each falling back to the requirement itself) plus
+        # the general requirement as the bullet-channel slot. Slots come
+        # from the decomposition — not from the hooks — so placeholder
+        # coverage still works when embeddings are unavailable.
+        given = decomposition.get(requirement) or {}
+        keybert_slots = _unique_strings(given.get("keybert")) or [requirement]
+        ner_slots = _unique_strings(given.get("ner")) or [requirement]
+        slot_texts = _unique_strings(keybert_slots + ner_slots + [requirement])
+
+        hooks = hooks_by_requirement.get(requirement)
+        embedding_by_slot: dict[str, list[float]] = {}
+        if hooks is not None:
+            embedding_by_slot[requirement] = hooks.general_embedding
+            embedding_by_slot.update(
+                {hook.text: hook.embedding for hook in hooks.sub_requirements}
             )
-            similarity = np.clip(jd_matrix @ resume_matrix.T, -1.0, 1.0)
-            for slot_index, slot in enumerate(slot_strings):
-                for evidence_index, evidence_item in enumerate(resume_strings):
-                    alignment = float(similarity[slot_index, evidence_index])
-                    if alignment < EMISSION_FLOORS[source]:
+
+        # Education lines are only ever eligible for requirements that
+        # can be answered from a non-role section (step 5).
+        if requires_education_evidence(requirement):
+            eligible_indices = list(range(len(all_units)))
+        else:
+            eligible_indices = list(range(bullets_count))
+
+        candidates: list[AlignmentEvidence] = []
+        if hooks is not None and eligible_indices and unit_matrix.size:
+            slot_matrix = np.clip(
+                np.asarray(
+                    [embedding_by_slot[slot] for slot in slot_texts],
+                    dtype=float,
+                ),
+                -1.0,
+                1.0,
+            )
+            unit_scores = unit_matrix @ slot_matrix.T
+            phrase_scores = (
+                phrase_matrix @ slot_matrix.T if phrase_matrix.size else None
+            )
+
+            for slot_index, slot in enumerate(slot_texts):
+                slot_norm = _alignment_normalize(slot)
+                # Best phrase cosine per unit and kind for this slot.
+                ner_phrase_max = np.full(len(all_units), -np.inf)
+                keybert_phrase_max = np.full(len(all_units), -np.inf)
+                if phrase_scores is not None and phrase_owner_array.size:
+                    scores = phrase_scores[:, slot_index]
+                    np.maximum.at(
+                        ner_phrase_max,
+                        phrase_owner_array[ner_phrase_rows],
+                        scores[ner_phrase_rows],
+                    )
+                    np.maximum.at(
+                        keybert_phrase_max,
+                        phrase_owner_array[keybert_phrase_rows],
+                        scores[keybert_phrase_rows],
+                    )
+
+                for unit_index in eligible_indices:
+                    signals: list[tuple[float, int, str]] = [
+                        (
+                            float(unit_scores[unit_index, slot_index]),
+                            2,
+                            "bulletpoints",
+                        )
+                    ]
+                    if slot_norm in unit_ner_norms[unit_index]:
+                        signals.append((1.0, 0, "ner"))
+                    if slot_norm in unit_keybert_norms[unit_index]:
+                        signals.append((1.0, 1, "keybert"))
+                    if np.isfinite(ner_phrase_max[unit_index]):
+                        signals.append(
+                            (float(ner_phrase_max[unit_index]), 0, "ner")
+                        )
+                    if np.isfinite(keybert_phrase_max[unit_index]):
+                        signals.append(
+                            (
+                                float(keybert_phrase_max[unit_index]),
+                                1,
+                                "keybert",
+                            )
+                        )
+                    # Only floor-passing signals compete; the winner's
+                    # source is what the floor applies to.
+                    passing = [
+                        (value, rank, source)
+                        for value, rank, source in signals
+                        if value >= EMISSION_FLOORS[source]
+                    ]
+                    if not passing:
                         continue
+                    value, _rank, source = max(
+                        passing, key=lambda signal: (signal[0], -signal[1])
+                    )
+                    unit = all_units[unit_index]
                     candidates.append(
                         AlignmentEvidence(
                             source=source,
                             requirement=requirement,
                             sub_requirement=slot,
-                            evidence=evidence_item,
-                            alignment=alignment,
+                            evidence=unit.text,
+                            alignment=value,
                             exact_match=(
-                                _alignment_normalize(slot)
-                                == _alignment_normalize(evidence_item)
+                                slot_norm == _alignment_normalize(unit.text)
                             ),
                         )
                     )
 
-        # De-duplicate across sources within this requirement: a single
-        # resume sentence is cited by whichever row aligns with it most
-        # strongly, and never twice.
+        # De-duplicate within the requirement: one resume string is
+        # cited by whichever row wins on (alignment, gate priority) and
+        # never twice.
         candidates.sort(
             key=lambda item: (
                 -item.alignment,
-                SOURCE_PRIORITY.index(item.source),
+                GATE_PRIORITY.index(item.source),
                 item.evidence,
                 item.sub_requirement,
             )
@@ -508,29 +868,23 @@ def alignment_machine(
             if len(rows) < max_evidence_per_requirement:
                 rows.append(candidate)
 
-        # Emit each sub-requirement once, in a stable order, and give the
-        # ones with no cited evidence a placeholder so they still count.
-        emitted_sub_requirements: list[str] = []
-        for source in SOURCE_PRIORITY:
-            for slot in slots_by_requirement[requirement][source]:
-                if slot not in emitted_sub_requirements:
-                    emitted_sub_requirements.append(slot)
-
-        for slot in emitted_sub_requirements:
+        # Slots without cited evidence get a placeholder so C3 still
+        # counts them against coverage.
+        for slot in slot_texts:
             rows = selected_by_sub_requirement.get(slot)
             if rows:
                 alignments.extend(rows)
-                continue
-            alignments.append(
-                AlignmentEvidence(
-                    source="bulletpoints",
-                    requirement=requirement,
-                    sub_requirement=slot,
-                    evidence="",
-                    alignment=0.0,
-                    exact_match=False,
+            else:
+                alignments.append(
+                    AlignmentEvidence(
+                        source="bulletpoints",
+                        requirement=requirement,
+                        sub_requirement=slot,
+                        evidence="",
+                        alignment=0.0,
+                        exact_match=False,
+                    )
                 )
-            )
     return alignments
 
 
@@ -681,19 +1035,29 @@ def analyze_resume(
     supplemental_keyphrases: set[str] | None = None,
     bullet_similarity: object | None = None,
     preferred_requirements: list[RequirementItem] | None = None,
+    resume_raw: str | None = None,
 ):
+    """Run alignment and summarise it.
+
+    ``resume`` is the extraction-preprocessed text (entities/keyphrases
+    only see body content); ``resume_raw`` is the original document —
+    the evidence pool needs its headings to find the education and
+    certifications sections (falls back to ``resume``).
+    """
     resume_entities = extract_domain_entities(resume)
     jd_entities = extract_domain_entities(job_description)
 
     requirement_strings = getattr(bullet_similarity, "job_description_bullets", [])
+    pool = build_evidence_pool(
+        resume_raw if resume_raw is not None else resume,
+        getattr(bullet_similarity, "resume_bullets", []),
+    )
     alignment_evidence = alignment_machine(
-        {
-            "ner": _flatten_entities(resume_entities),
-            "keybert": list(resume_keyphrases or []),
-            "bulletpoints": getattr(bullet_similarity, "resume_bullets", []),
-        },
+        pool,
         requirement_strings,
-        requirement_subrequirements=decompose_requirements(requirement_strings),
+        requirement_subrequirements=decompose_requirements(
+            requirement_strings
+        ),
     )
 
     matched, underrepresented, missing, score = _summarize_alignment(alignment_evidence)
