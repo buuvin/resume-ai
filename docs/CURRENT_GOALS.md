@@ -521,7 +521,7 @@ as the spec asks).
 | `sub_requirement` | `str` | the decomposed part of the requirement that was matched |
 | `evidence` | `str` | the original resume string that matched |
 | `alignment` | `float` | cosine similarity of the selected match |
-| `exact_match` | `bool` | normalised string equality of requirement and evidence |
+| `exact_match` | `bool` | normalised word-boundary containment between requirement and evidence, either direction |
 
 **Invariants**
 

@@ -357,6 +357,20 @@ def _alignment_normalize(text: str) -> str:
     return SYNONYMS.get(normalized, normalized)
 
 
+def _exact_match(slot: str, evidence: str) -> bool:
+    """Verbatim overlap between a sub-requirement and its evidence.
+
+    Either direction counts: the normalised sub-requirement inside the
+    normalised evidence (a JD phrase quoted by a bullet) or the evidence
+    inside the sub-requirement (a short citable fragment of the
+    requirement). Space-padding enforces word boundaries so ``java``
+    never matches ``javascript``.
+    """
+    left = f" {_alignment_normalize(slot)} "
+    right = f" {_alignment_normalize(evidence)} "
+    return left in right or right in left
+
+
 def decompose_requirements(
     requirements: list[str],
 ) -> dict[str, dict[str, list[str]]]:
@@ -832,9 +846,7 @@ def alignment_machine(
                             sub_requirement=slot,
                             evidence=unit.text,
                             alignment=value,
-                            exact_match=(
-                                slot_norm == _alignment_normalize(unit.text)
-                            ),
+                            exact_match=_exact_match(slot, unit.text),
                         )
                     )
 

@@ -10,6 +10,7 @@ from app.services.analysis import (
     EvidencePool,
     EvidenceUnit,
     _alignment_normalize,
+    _exact_match,
     _summarize_alignment,
     alignment_machine,
     build_evidence_pool,
@@ -59,6 +60,22 @@ def _extract_resume_pdf(resume_path: Path) -> str:
 def test_alignment_normalize_expands_and_canonicalizes_aliases():
     assert _alignment_normalize("AWS") == "amazon web services"
     assert _alignment_normalize("AWS Lambda") == "amazon web services"
+
+
+def test_exact_match_word_boundary_containment_either_direction():
+    # Sub-requirement quoted verbatim inside the bullet.
+    assert _exact_match("Python APIs", "Built Python APIs for reporting")
+    # Evidence as a fragment of the requirement.
+    assert _exact_match("Python backend development", "Python")
+    # Full equality.
+    assert _exact_match("Machine learning", "machine learning")
+    # Abbreviation normalisation applies to the comparison.
+    assert _exact_match("AWS Lambda", "Deployed lambda on AWS")
+
+    # Word boundaries: java is not javascript.
+    assert not _exact_match("java", "javascript experience")
+    # Unrelated strings stay false.
+    assert not _exact_match("Python APIs", "Built reports for finance")
 
 
 def test_alignment_machine_retrieves_units_against_hooks(monkeypatch):
