@@ -225,29 +225,41 @@ This layer determines what changes should be made.
 
 **Responsibilities**
 
-Identify:
+Identify, per requirement:
 
-- Which bullets should be rewritten
-- Which skills should be emphasized
-- Which content should be removed or replaced
-
-Deterministic and rule-based (non-LLM).
+- How well the requirement is covered (`matched` / `underrepresented` / `missing`)
+- Why, grounded in the retrieved evidence (the reasoning)
+- Which action fits (`add_evidence`, `strengthen`, `reword`, `remove`, `reinforce`)
+- Which evidence rows support the verdict
 
 **Design**
 
-The layer consumes the alignment machine's output — the cited evidence per requirement —
-and converts it into a ranked, actionable list. Each action names the requirement, the
-reason, the evidence that supports the reason, and the section the change belongs in.
-Actions are prioritised: a required requirement with no evidence outranks a preferred
-requirement with partial evidence.
+LLM-driven via OpenRouter (the `openai` package pointed at
+`https://openrouter.ai/api/v1`, no extra dependency), implemented in
+`app/services/evaluation.py`. `evaluate_requirement` sends an **evidence-pool-only
+payload** — role/company context (JD head), one requirement, and its Phase 4R
+retrieved rows — with no C3 hint, so the LLM judges blind and independently. It
+picks `coverage` from the C3 label set and `recommended_action` from the action
+set, writes the reasoning, and cites only verbatim pool rows (hallucinated
+citations are filtered out).
 
-> **Current status: stubbed.** `app/routes/analyze.py` currently produces a single
-> template string naming the top three missing skills, plus a placeholder explanation.
-> `ImprovementResult.rewritten_bullets` is always empty. Rebuilding this layer is
-> **Phase 5** of the MVP plan (the Phase 4R pivot deferred all action-related work —
-> see `CURRENT_GOALS.md`). The Phase 3 extractor already surfaces
-> required and preferred requirement groups with stored weights
-> (`AnalysisResult.preferred_requirements`), which this layer will consume.
+The LLM verdict lives in `ImprovementAction` only. The numeric score and the
+`matched`/`underrepresented`/`missing` sets in `AnalysisResult` stay
+deterministic C3 — the two verdicts are independent and may disagree by design.
+Actions are queued required-first, then preferred (stored weight 1.0 / 0.5
+orders the queue; weight is not persisted).
+
+Fail-soft: without `OPENROUTER_API_KEY` there are no API calls, no artefact,
+and `ImprovementResult.actions` is empty. Model id comes from
+`OPENROUTER_MODEL` (default `openai/gpt-4o-mini`).
+
+> **Current status: implemented (Phase 5).** `collect_and_write_actions` runs
+> route-time inside `build_response` and writes
+> `output/improvement_action_<case_id>.json` when there is at least one action
+> (`case_id` is an explicit request param, default `adhoc`). The template
+> summary/placeholder strings in `app/routes/analyze.py` are unchanged, and
+> `ImprovementResult.rewritten_bullets` is still empty — bullet rewriting
+> belongs to the refinement layer (**Phase 5.5**, §4.5).
 
 ---
 
@@ -272,17 +284,21 @@ The LLM is used only after analysis and optimization.
 
 The layer is defined behind a `RefinementProvider` interface with two implementations:
 
-- `OpenAIProvider` — used when `OPENAI_API_KEY` is set. Uses a small, fast model
-  (`gpt-4o-mini`) at temperature 0, with a prompt that forbids introducing any
-  technology, metric, employer or accomplishment not present in the input.
-- `LocalGroundedProvider` — the default, used when no API key is configured. Performs a
-  strictly grounded rewrite: it promotes requirement terms that are *already present* in
-  the bullet and otherwise leaves the wording untouched. It cannot introduce facts, so
-  the no-hallucination constraint holds with no network access at all.
+- `LocalGroundedProvider` — the default. Performs a strictly grounded rewrite: it
+  promotes requirement terms that are *already present* in the bullet and
+  otherwise leaves the wording untouched. It cannot introduce facts, so the
+  no-hallucination constraint holds with no network access at all. (The
+  originally planned separate `OpenAIProvider` was dropped: the OpenRouter
+  connection introduced by Phase 5 in `app/services/evaluation.py` already
+  covers remote calls, and this layer's default path must work without a key.)
+- A remote provider (optional, reusing the Phase 5 OpenRouter client) when
+  `OPENROUTER_API_KEY` is set — same grounded-prompt constraints, temperature 0.
 
-> **Current status: not implemented.** `openai` and `python-dotenv` are present in
-> `requirements.txt` but there is no LLM code in the project. Building this layer with
-> the provider abstraction and a working no-API-key default is Phase 5 of the MVP plan.
+> **Current status: not implemented (Phase 5.5).** Phase 5 landed the OpenRouter
+> client (`app/services/evaluation.py`, fail-soft without `OPENROUTER_API_KEY`),
+> which this layer will reuse; `python-dotenv` is present in `requirements.txt`.
+> Building the provider abstraction and the no-API-key default is Phase 5.5 of
+> the MVP plan.
 >
 > The point of the local provider is that the system is demonstrable end to end —
 > including the LLM stage — on a machine with no credentials, while keeping the
@@ -304,15 +320,25 @@ The layer is defined behind a `RefinementProvider` interface with two implementa
   "improvements": {
     "rewritten_summary": "",
     "rewritten_bullets": [],
-    "explanations": []
+    "explanations": [],
+    "actions": [
+      {
+        "requirement": "",
+        "coverage": "matched",
+        "reasoning": "",
+        "recommended_action": "reinforce",
+        "supporting_evidence": []
+      }
+    ]
   }
 }
 ```
 
-> **Current status: implemented** as `AnalyzeResponse` in `app/models/schemas.py`, with
-> `alignment_evidence` added to `AnalysisResult` and `actions` planned for
-> `ImprovementResult`. The frontend renders the analysis cards but does **not** yet
-> render the evidence rows — see Phase 6 of the MVP plan.
+> **Current status: implemented** as `AnalyzeResponse` in `app/models/schemas.py`,
+> with `alignment_evidence` on `AnalysisResult` and `actions` (Phase 5 LLM
+> verdicts) on `ImprovementResult`. The frontend renders the analysis cards but
+> does **not** yet render the evidence rows or the actions — see Phase 6 of the
+> MVP plan.
 
 ---
 

@@ -64,10 +64,17 @@ def _run_case(resume_text: str, case: dict, verbose: bool) -> dict:
 
     buffer = io.StringIO()
     if verbose:
-        response = build_response(resume_text, case["job_description"], "")
+        response = build_response(
+            resume_text, case["job_description"], "", case_id=case["case_id"]
+        )
     else:
         with contextlib.redirect_stdout(buffer):
-            response = build_response(resume_text, case["job_description"], "")
+            response = build_response(
+                resume_text,
+                case["job_description"],
+                "",
+                case_id=case["case_id"],
+            )
 
     analysis = response.analysis
     write_alignment_evidence(

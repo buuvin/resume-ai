@@ -9,10 +9,11 @@ Read this file for what is true *today*.
 
 ---
 
-## Immediate next steps — Phase 5
+## Immediate next steps — Phase 5.5
 
-**Phase 0, 1, 2, 2.5, 3 are complete and committed. Phase 4R (the pivot below) is
-complete but uncommitted.**
+**Phase 0, 1, 2, 2.5, 3 are complete and committed. Phase 4R (the pivot below)
+is complete and committed (`ca24756`, `1e0bdfd`). Phase 5 implementation is
+complete and committed — see *Phase 5* below.**
 
 Phase 0 (`b014ec8`) unblocked the build. Phase 1 (`1ba0f94`, `68d999e`) fixed the
 resume evidence pool. Phase 2 rebuilt the alignment machine (per-source similarity
@@ -21,7 +22,7 @@ mean-over-sub-requirements scoring). Phase 2.5 calibrated the floor per source.
 Phase 3 landed the job-description requirement extractor — the product path now
 produces evidence for **all five fixtures** (previously 4 of 5 returned zero rows).
 
-### Phase 4R — retrieval pivot (2026-12-04, uncommitted)
+### Phase 4R — retrieval pivot (2026-12-04, committed `ca24756`, `1e0bdfd`)
 
 **The all-pairs alignment machine was scrapped** (the unpushed `f9a9e83` Phase 4
 commit was reset away, not reverted). Rationale: evidence collection and
@@ -31,7 +32,7 @@ The pivot keeps only Phase 4's schema task (`ImprovementAction`,
 `ImprovementResult.actions`) and re-opens everything action-related as Phase 5.
 
 What the machine does now (evidence-first retrieval, recall only — judging
-strength is Phase 5's job):
+strength is Phase 5's job, now landed in the action layer):
 
 1. Required/preferred extraction unchanged (Phase 3).
 2. Requirements decompose via KeyBERT/NER; the **general requirement embedding**
@@ -48,8 +49,9 @@ strength is Phase 5's job):
    and the cap `k=10` are unchanged.
 5. **Only bullets (and gated section lines) are citable** — standalone resume
    KeyBERT/NER phrases are dropped as evidence.
-6. Scoring/classification stays byte-for-byte C3 (0.70/0.45 thresholds),
-   provisional until Phase 5.
+6. Scoring/classification stays byte-for-byte C3 (0.70/0.45 thresholds) —
+   the presented score. Phase 5 adds an *independent* LLM verdict beside
+   it (in `ImprovementAction`), never a revision of it.
 
 **Measured drift (demo, 5 fixtures, pre-pivot C3 → post-pivot):**
 
@@ -194,7 +196,7 @@ mean.
 | Tests | `tests/test_analyze.py`, `tests/test_embeddings.py`, `tests/test_optimization.py`, `tests/test_section_parsing.py` |
 | Job-description fixtures (ground truth) | `input/job_description_cases.json` |
 | Reference resume | `input/Bhuvan_Balagar_Resume-1.pdf` |
-| Analysis artefacts (git-ignored) | `output/alignment_evidence.json`, `output/resume_evidence.json` |
+| Analysis artefacts (git-ignored) | `output/alignment_evidence.json`, `output/resume_evidence.json`, `output/improvement_action_<case_id>.json` |
 | Environment spec | `environment.yml`, `requirements.txt` |
 | Environment bootstrap script | `scripts/setup_env.sh` |
 | Demo runner | `scripts/demo.py` |
@@ -204,9 +206,11 @@ mean.
 
 ## Current repository status
 
-- Branch `main`, tracking `origin/main`. Last commit: `ccd0b0f`
-  *feat: adopt C3 scoring to fix R1 slot dilution*. Phase 4R work is
-  uncommitted on top.
+- Branch `main`, tracking `origin/main`. Last code commits: `ca24756`
+  *feat: pivot Phase 4R to evidence-first retrieval pipeline* and
+  `1e0bdfd` *fix: exact_match uses word-boundary containment*. Phase 5
+  (OpenRouter action layer) is implemented and committed together with
+  this documentation update.
 - **Phase 0 is complete** (`b014ec8`) — test collection unblocked, `en_core_web_sm`
   pinned into the Docker image, `pyproject.toml` added, whitespace-only diffs stripped.
 - **Phase 1 is complete** (`1ba0f94`, `68d999e`) — PDF line-wrap fragments are joined
@@ -231,11 +235,13 @@ mean.
   against fixture ground truth at recall 1.000 / precision 1.000 for both groups;
   `parse_sections` hardened so bullet lines are never headings. Verified: demo 5/5
   non-zero (previously 4 of 5 at zero rows).
-- **55 tests pass** in the conda development environment.
+- **65 tests pass** in the conda development environment.
 - **The development environment is a conda env, not Docker.** See *Environment setup*.
   The Docker build is reserved for the final MVP (Phase 9).
-- The remaining substantive work is **Phase 5** — see *Immediate next steps* at the top
-  of this file. The R1 slot-dilution decision is **resolved** (C3 scoring); remaining
+- The remaining substantive work is **Phase 5.5 onward** (refinement layer,
+  frontend, docs, polish) — see *Immediate next steps* at the top
+  of this file. Phase 5 (the OpenRouter action layer) is **implemented**. The R1
+  slot-dilution decision is **resolved** (C3 scoring); remaining
   open decisions are listed under *Open decisions*.
 
 ---
@@ -305,7 +311,7 @@ mean.
 | `/health` | GET | — | `{"status": "ok"}` |
 | `/analyze` | POST | JSON `AnalyzeRequest` | implemented |
 | `/analyze-upload` | POST | multipart form (text and/or files) | implemented |
-| `/optimize` | POST | — | **planned** (Phase 5) |
+| `/optimize` | POST | — | **planned** (Phase 5.5) |
 
 `AnalyzeRequest` = `resume_text`, `job_description_text`, optional `supplemental_text`.
 `AnalyzeResponse` = `{ analysis: AnalysisResult, improvements: ImprovementResult }`.
@@ -461,7 +467,8 @@ anything outside the taxonomy.
 ### 6. Smaller items
 
 - `black` and `ruff` are in `requirements.txt`; `ruff` is the one worth keeping.
-- `python-dotenv` and `openai` are installed but unused — there is no LLM code yet.
+- `python-dotenv` is installed but unused (env vars are read directly via `os.environ`);
+  `openai` is the Phase 5 OpenRouter client (`app/services/evaluation.py`).
 - `pypdf2` is unused (`pdfplumber` handles PDFs).
 - `output/` is git-ignored, so analysis artefacts are not versioned. Regenerate them
   with `python scripts/demo.py`.
@@ -630,7 +637,8 @@ Ordered by dependency. Phases 0–3 make the pipeline *correct*; 4–6 make it *
       extractor returns both groups; alignment consumes **required only** (aligning
       preferred too would double slot counts and worsen the R1 dilution); preferred
       surfaces as `AnalysisResult.preferred_requirements`; weights are stored data —
-      consuming them in scoring is Phase 5.*
+      consuming them in scoring is out of scope (score stays required-only);
+      weight orders the Phase 5 action queue instead.*
 - [x] Wire the route: required lines feed `compare_bullet_embeddings` through the
       optional `job_bullets` parameter so alignment and the similarity matrix see
       identical strings; `job_section_names={"requirements"}` dropped from
@@ -648,23 +656,59 @@ Ordered by dependency. Phases 0–3 make the pipeline *correct*; 4–6 make it *
 - The rest of the old Phase 4 plan (rule-based action generation, gap severity,
       target sections) was **scrapped by the Phase 4R pivot** — see the pivot
       record at the top of this file. Evidence strength judgment and ranked
-      actions are Phase 5's.
+      actions landed in Phase 5 (LLM action layer).
 
-### Phase 5 — Action layer + LLM refinement (no API key required)
+### Phase 5 — OpenRouter LLM Action Layer — implemented
 
-- [ ] Evidence-strength judgment over the retrieval candidates (which retrieved
-      rows actually count as present evidence — the pivot deliberately left this
-      open).
-- [ ] Ranked `ImprovementAction`s: `add_evidence`, `strengthen`, `reword`,
-      `remove`, `reinforce`; required over preferred; weighted by gap severity.
-      Populate `ImprovementResult.actions`, replacing the current string template.
-- [ ] Each action carries the requirement, the reason, the cited evidence, and a
-      suggested target section.
-- [ ] Decide preferred-requirement handling (method A is up in the air — see
-      *Open decisions*).
+Transport is the existing `openai` package pointed at OpenRouter via
+`base_url` (no new dependency). Env vars: `OPENROUTER_API_KEY` (required for
+calls) and `OPENROUTER_MODEL` (defaults to `openai/gpt-4o-mini`).
+
+- [x] OpenRouter connection in `app/services/evaluation.py` (`_build_client`).
+      API key + model provided by env once code is in place.
+- [x] `evaluate_requirement(requirement, role_context, evidence_rows, client,
+      model)` calls the LLM with the **evidence pool only**: role/company
+      context (JD head, first 600 chars) + one requirement + its Phase 4R
+      retrieved rows. **No C3 hint** — the LLM judges blind, so its verdict
+      is independent of the deterministic score.
+- [x] `collect_improvement_actions(...)` loops requirements — required first,
+      then preferred (stored weight 1.0 / 0.5 only orders the queue; weight
+      is **not** persisted). Preferred requirements have no alignment rows
+      today, so they are judged with an empty evidence pool.
+- [x] Fail-soft: no `OPENROUTER_API_KEY` → no API calls, no file written,
+      `actions=[]` (the template stub in `build_response` is unchanged).
+      API/parse errors are swallowed per requirement. Tests mock the client —
+      `tests/conftest.py` strips the key so no test can reach the network.
+- [x] `ImprovementAction` output (5 fields, schema replaced in
+      `app/models/schemas.py`):
+      ```json
+      {
+        "requirement": "...",
+        "coverage": "matched | underrepresented | missing",
+        "reasoning": "...",
+        "recommended_action": "add_evidence | strengthen | reword | remove | reinforce",
+        "supporting_evidence": ["..."]
+      }
+      ```
+      The LLM is the decision-maker for the action layer: it picks `coverage`
+      from the C3 label set, picks `recommended_action` from the Phase 4
+      action set, writes the reasoning, and chooses which retrieved rows are
+      relevant (`supporting_evidence` is filtered to verbatim pool rows, so
+      hallucinated citations are dropped). It never touches the numeric score
+      — `AnalysisResult` stays deterministic C3, so the two verdicts are
+      independent and may disagree (intended).
+- [x] Output stored as `output/improvement_action_<case_id>.json`.
+      `case_id` is an explicit param (`AnalyzeRequest.case_id`, default
+      `"adhoc"`; `/analyze-upload` takes a form field; `scripts/demo.py`
+      passes the fixture `case_id`).
+- [x] Route-time wiring in `build_response` → `ImprovementResult.actions`.
+- [x] Tests: `tests/test_evaluation.py` (mocked client, no network) —
+      schema validation, required-before-preferred ordering, fail-soft
+      (no key → no calls → no file), API/parse-error fail-soft,
+      filename sanitisation, evidence filtering.
+
+### Phase 5.5 — LLM Refinement Layer (no API key required)
 - [ ] New `app/services/refinement.py` with a `RefinementProvider` interface.
-- [ ] `OpenAIProvider` — used only when `OPENAI_API_KEY` is set; strict prompt that
-      forbids introducing unsupported experience.
 - [ ] `LocalGroundedProvider` — the default. Rewrites by promoting requirement terms
       *already present* in the bullet. Adds no facts, so the no-hallucination rule
       holds without any network access.
@@ -736,14 +780,20 @@ Not in scope for the MVP. Listed so they are not lost.
 
 These hold across every change and are the core of the project's value proposition.
 
-- **Analysis first.** Deterministic analysis before any LLM refinement. The LLM only
-  rewrites; it never decides whether something is present.
+- **Analysis first.** Deterministic analysis before any LLM refinement. The LLM
+  never changes the numeric score or the C3 classification — presence in
+  `AnalysisResult` is always decided deterministically. The Phase 5 action layer
+  lets the LLM judge evidence fit per requirement (`ImprovementAction.coverage`),
+  but only as an independent verdict beside the score, drawn from the C3 label
+  set.
 - **No hallucination.** Never introduce experience, metrics, employers or technologies
-  that are not present in the resume or supplemental context.
+  that are not present in the resume or supplemental context. LLM-produced
+  `supporting_evidence` is filtered to verbatim rows from the provided pool.
 - **Explainability.** Every score must be traceable to a cited piece of evidence.
   A score without a citation is a bug.
 - **Determinism.** The same inputs must produce the same analysis. No hidden model
-  behaviour in the scoring path.
+  behaviour in the scoring path (`AnalysisResult` stays byte-for-byte C3; the LLM
+  runs only in the action layer, fail-soft and outside the score).
 - **Tests.** Any change to analysis logic gets a focused test. Keep fixtures small.
 - **Documentation.** This file and `PROJECT_CONTEXT.md` are updated in the same commit
   as the code they describe.
@@ -804,8 +854,11 @@ python -c "import spacy; spacy.load('en_core_web_sm'); print('OK')"
 
 - The first request loads the `all-MiniLM-L6-v2` model and is slow. Subsequent requests
   reuse the cached model (`lru_cache` on `get_embedding_model`).
-- Environment variables: set `OPENAI_API_KEY` only if you want the OpenAI refinement
-  provider. The default local provider needs nothing.
+- Environment variables: set `OPENROUTER_API_KEY` to enable the Phase 5 action
+  layer (`output/improvement_action_<case_id>.json` + `improvements.actions`);
+  without it the route fails soft with `actions=[]`. Optionally set
+  `OPENROUTER_MODEL` (default `openai/gpt-4o-mini`). The Phase 5.5 local
+  refinement provider needs nothing.
 - `output/` is git-ignored and regenerated by `python scripts/demo.py`.
 
 ### Docker (Phase 9 — not the dev loop)
@@ -825,11 +878,13 @@ decisions (root `Dockerfile` vs `.devcontainer/`, non-root user, verification).
    labels in `scripts/score_experiment.py`; measurements, limitations (single
    new-grad resume) and the two matcher gaps recorded under *R1 slot dilution —
    resolved* at the top of this file.
-2. **Preferred requirements** — score them at a lower weight (extractor stores 0.5), or
-   exclude them from the score and surface them only in the optimization queue? Each
-   fixture has 1–22 `expected_preferred` entries, so this materially changes the
-   headline number. *Current assumption: lower weight; consumption is Phase 5.*
-   **✅ extraction half resolved in Phase 3** — both groups are extracted and validated.
+2. ~~**Preferred requirements**~~ — **✅ RESOLVED in Phase 5.** Excluded from the
+   score (it stays required-only C3, unchanged); surfaced in the action layer
+   instead — `collect_improvement_actions` evaluates required first, then
+   preferred, with stored weight (1.0 / 0.5) ordering the queue only (weight is
+   not persisted in `ImprovementAction`). *Previously: lower weight, consumption
+   is Phase 5.* **Extraction half resolved earlier in Phase 3** — both groups
+   are extracted and validated.
 3. **Supplemental text** — currently extracted for entities and keyphrases but never
    enters the alignment. Either feed it in as a separate, flagged evidence source, or
    document it as analysis-only context.

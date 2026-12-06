@@ -7,6 +7,7 @@ class AnalyzeRequest(BaseModel):
     resume_text: str = Field(..., min_length=1)
     job_description_text: str = Field(..., min_length=1)
     supplemental_text: str | None = None
+    case_id: str = "adhoc"
 
 class DomainEntities(BaseModel):
     languages: list[str] = Field(default_factory=list)
@@ -46,17 +47,21 @@ class AnalysisResult(BaseModel):
     preferred_requirements: list[RequirementItem] = Field(default_factory=list)
 
 class ImprovementAction(BaseModel):
-    """One ranked, deterministic recommended change (Phase 4)."""
+    """One LLM-judged recommended change (Phase 5).
 
-    action: Literal[
+    The LLM picks ``coverage`` from the C3 label set and
+    ``recommended_action`` from the action set, writes the reasoning, and
+    chooses which retrieved rows support the verdict. It never touches
+    the deterministic score in ``AnalysisResult``.
+    """
+
+    requirement: str
+    coverage: Literal["matched", "underrepresented", "missing"]
+    reasoning: str
+    recommended_action: Literal[
         "add_evidence", "strengthen", "reword", "remove", "reinforce"
     ]
-    requirement: str
-    reason: str
-    cited_evidence: list[str] = Field(default_factory=list)
-    target_section: str = ""
-    severity: float
-    weight: float
+    supporting_evidence: list[str] = Field(default_factory=list)
 
 
 class ImprovementResult(BaseModel):

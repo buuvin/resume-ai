@@ -18,12 +18,21 @@ from app.services.embeddings import (
     extract_keyphrases,
     print_bullet_similarity,
 )
+from app.services.evaluation import (
+    collect_and_write_actions,
+    group_evidence_by_requirement,
+)
 from app.services.ingestion import extract_upload_text
 from app.services.requirements import ExtractedRequirements, extract_requirements
 
 router = APIRouter()
 
-def build_response(resume_text: str, job_description_text: str, supplemental_text: str):
+def build_response(
+    resume_text: str,
+    job_description_text: str,
+    supplemental_text: str,
+    case_id: str = "adhoc",
+):
     keyphrases = {}
     bullet_similarity = None
     extracted = ExtractedRequirements()
@@ -83,6 +92,19 @@ def build_response(resume_text: str, job_description_text: str, supplemental_tex
         getattr(bullet_similarity, "resume_bullets", []),
         resume_title_lines=analysis.resume_title_lines,
     )
+    # Phase 5 action layer: judge the evidence pool per requirement via
+    # OpenRouter. Fail-soft — no OPENROUTER_API_KEY means no calls, no
+    # file, actions=[] below.
+    evidence_by_requirement = group_evidence_by_requirement(
+        analysis.alignment_evidence
+    )
+    actions = collect_and_write_actions(
+        required_requirements=list(evidence_by_requirement),
+        preferred_requirements=analysis.preferred_requirements,
+        role_context=job_description_text[:600],
+        evidence_by_requirement=evidence_by_requirement,
+        case_id=case_id,
+    )
     if analysis.missing_skills:
         top_gap_list = ", ".join(analysis.missing_skills[:3])
         rewritten_summary = (
@@ -109,6 +131,7 @@ def build_response(resume_text: str, job_description_text: str, supplemental_tex
             rewritten_summary=rewritten_summary,
             rewritten_bullets=[],
             explanations=explanations,
+            actions=actions,
         ),
     )
 
@@ -119,6 +142,7 @@ def analyze(request: AnalyzeRequest):
         request.resume_text,
         request.job_description_text,
         request.supplemental_text or "",
+        case_id=request.case_id,
     )
 
 
@@ -127,6 +151,7 @@ async def analyze_upload(
     resume_text: str = Form(""),
     job_description_text: str = Form(""),
     supplemental_text: str = Form(""),
+    case_id: str = Form("adhoc"),
     resume_file: UploadFile | None = File(None),
     job_description_file: UploadFile | None = File(None),
     supplemental_file: UploadFile | None = File(None),
@@ -151,4 +176,5 @@ async def analyze_upload(
         resume_text.strip(),
         job_description_text.strip(),
         supplemental_text.strip(),
+        case_id=case_id.strip() or "adhoc",
     )
