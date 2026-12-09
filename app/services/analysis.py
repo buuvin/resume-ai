@@ -134,6 +134,12 @@ COVERAGE_ALPHA = 0.3
 # phrases and NER entities reach 0.7-1.0 (measured across the five
 # fixture cases in input/job_description_cases.json).
 EMISSION_FLOORS = {"bulletpoints": 0.40, "keybert": 0.50, "ner": 0.50}
+# Phase 5.1: emission floor for soft-skill requirements, which retrieve
+# by whole-unit cosine only (no decomposition, no exact gates). Lower
+# than the technical floors on purpose — weaker rows are allowed through
+# so the LLM can judge which evidence actually tackles the requirement.
+# Tweak later if measured.
+SOFT_SKILL_EMISSION_FLOOR = 0.25
 # Gate priority for the retrieval machine (Phase 4R, step 4): an exact
 # NER entity match outranks an exact KeyBERT match, which outranks pure
 # whole-unit cosine. Ties on equal alignment resolve in this order.
@@ -386,6 +392,13 @@ def decompose_requirements(
 
     decomposed = {}
     for requirement in _unique_strings(requirements):
+        # Phase 5.1: soft-skill requirements are never decomposed —
+        # KeyBERT/NER would only produce indicator-word junk for them
+        # ("ability", "experience"), so they retrieve by whole-unit
+        # cosine against the requirement itself instead.
+        if is_soft_skill(requirement):
+            decomposed[requirement] = {}
+            continue
         decomposed[requirement] = {
             "keybert": _unique_strings(extract_keyphrases(requirement)),
             "ner": _unique_strings(
@@ -441,6 +454,53 @@ class RequirementHooks:
         ]
 
 
+# Phase 5.1, task 3: words KeyBERT loves to emit as "phrases" for
+# requirements ("relevant experience", "proficiency", "skills") that
+# carry no competency — they retrieve weak junk evidence that drowns
+# stronger rows in the improvement actions. All-words rule: a KeyBERT
+# hook dies only when EVERY one of its words is on this list, so
+# "relevant experience" and "professional work" die while "presentation
+# communication skills", "research" and any concrete term survive.
+# KeyBERT hooks only — NER hooks are taxonomy terms, never junk — and
+# only for technical requirements (soft skills never get hooks, task 2).
+# The full-requirement fallback hook is never filtered. Dropping these
+# slots also shrinks C3's coverage denominator to competency-bearing
+# concepts only (task 3).
+JUNK_HOOK_WORDS: frozenset[str] = frozenset(
+    {
+        "experience",
+        "relevant",
+        "ability",
+        "knowledge",
+        "proficiency",
+        "coursework",
+        "internships",
+        "year",
+        "start",
+        "date",
+        "new",
+        "professional",
+        "academic",
+        "personal",
+        "projects",
+        "work",
+        "problem",
+        "skills",
+    }
+)
+
+
+def is_junk_hook(hook: str) -> bool:
+    """True when every word of a KeyBERT hook is blacklisted (task 3).
+
+    Tokenises on alphanumeric boundaries so ``problem-solving`` is two
+    words and ``steam`` never counts as ``team``. An empty hook has no
+    surviving word, so it counts as junk.
+    """
+    words = re.findall(r"[a-z0-9]+", hook.lower())
+    return all(word in JUNK_HOOK_WORDS for word in words)
+
+
 def build_requirement_hooks(
     requirements: list[str],
     requirement_subrequirements: dict[str, dict[str, list[str]]] | None = None,
@@ -472,6 +532,18 @@ def build_requirement_hooks(
             source: _unique_strings(given.get(source)) or [requirement]
             for source in DECOMPOSITION_SOURCES
         }
+        # Phase 5.1, task 3: junk KeyBERT hooks die (all-words rule).
+        # When every KeyBERT slot dies — or there was never a
+        # decomposition — the full-requirement hook takes over; it is
+        # never filtered.
+        surviving_keybert = [
+            slot
+            for slot in slots_by_requirement[requirement]["keybert"]
+            if not is_junk_hook(slot)
+        ]
+        slots_by_requirement[requirement]["keybert"] = (
+            surviving_keybert or [requirement]
+        )
 
     hook_texts = _unique_strings(
         requirement_strings
@@ -530,6 +602,63 @@ def requires_education_evidence(requirement: str) -> bool:
     """
     normalized = re.sub(r"[^a-z0-9]", "", requirement.lower())
     return any(term in normalized for term in EDUCATION_GATE_TERMS)
+
+
+# Phase 5.1, task 1: a requirement matching any of these terms is
+# classified a soft skill and takes the embedding-only retrieval path
+# (no KeyBERT/NER decomposition, no exact gates, lower emission floor).
+# Deterministic word-boundary match on the normalised requirement; both
+# sides run through ``clean_text`` so hyphenated terms ("cross-functional"
+# -> "cross functional") match either spelling. Kept independent of the
+# hook blacklist — the vocab decides the path, the blacklist only trims
+# KeyBERT hooks on technical requirements.
+SOFT_SKILL_VOCAB: tuple[str, ...] = (
+    # Communication
+    "communication",
+    "verbal",
+    "written",
+    "presentation",
+    "presentations",
+    "stakeholder",
+    "negotiation",
+    # Collaboration
+    "collaboration",
+    "collaborative",
+    "teamwork",
+    "team",
+    "cross-functional",
+    "interpersonal",
+    "active listening",
+    "conflict resolution",
+    # Leadership and growth
+    "leadership",
+    "mentorship",
+    "mentoring",
+    "coaching",
+    "adaptability",
+    "curiosity",
+    "self-motivated",
+    # Judgment and working style
+    "critical thinking",
+    "problem-solving",
+    "analytical",
+    "detail-oriented",
+    "attention to detail",
+    "time management",
+)
+
+
+def is_soft_skill(requirement: str) -> bool:
+    """True when a requirement is classified a soft skill (Phase 5.1).
+
+    Word-boundary containment of any ``SOFT_SKILL_VOCAB`` term in the
+    normalised requirement, so ``team`` never matches ``steam`` and
+    ``presentation`` never matches ``presentations`` unless listed.
+    """
+    normalized = f" {clean_text(requirement)} "
+    return any(
+        f" {clean_text(term)} " in normalized for term in SOFT_SKILL_VOCAB
+    )
 
 
 @dataclass(frozen=True)
@@ -680,12 +809,34 @@ def alignment_machine(
     without cited evidence get placeholder rows so C3 coverage still
     sees them. Retrieval only — judging whether a candidate is strong
     is Phase 5's job.
+
+    Phase 5.1 exception: soft-skill requirements (``is_soft_skill``)
+    skip decomposition and every exact/phrase gate — whole-unit cosine
+    against the requirement itself is the only signal, emitted from
+    ``SOFT_SKILL_EMISSION_FLOOR`` so weaker-but-relevant rows still
+    reach the LLM, which judges which evidence actually tackles the
+    requirement.
     """
     requirement_strings = _unique_strings(requirements)
     if not requirement_strings or max_evidence_per_requirement < 1:
         return []
 
-    decomposition = requirement_subrequirements or {}
+    # Phase 5.1: soft-skill requirements carry no decomposition — no
+    # KeyBERT/NER hooks are embedded for them and their slots collapse
+    # to the requirement itself in the loop below. Technical KeyBERT
+    # hooks are also stripped of all-junk phrases (task 3), so the
+    # hooks and the slots below always see the same competency-bearing
+    # set; NER hooks are taxonomy terms and are never filtered.
+    decomposition: dict[str, dict[str, list[str]]] = {}
+    for name, sources in (requirement_subrequirements or {}).items():
+        if is_soft_skill(name):
+            continue
+        surviving_keybert = [
+            phrase
+            for phrase in _unique_strings((sources or {}).get("keybert"))
+            if not is_junk_hook(phrase)
+        ]
+        decomposition[name] = {**(sources or {}), "keybert": surviving_keybert}
     hooks_by_requirement = build_requirement_hooks(
         requirement_strings, decomposition
     )
@@ -749,6 +900,10 @@ def alignment_machine(
         # the general requirement as the bullet-channel slot. Slots come
         # from the decomposition — not from the hooks — so placeholder
         # coverage still works when embeddings are unavailable.
+        # Soft requirements have no decomposition entry (filtered above),
+        # and junk KeyBERT phrases were stripped above (task 3), so
+        # their slots collapse to the requirement itself.
+        soft = is_soft_skill(requirement)
         given = decomposition.get(requirement) or {}
         keybert_slots = _unique_strings(given.get("keybert")) or [requirement]
         ner_slots = _unique_strings(given.get("ner")) or [requirement]
@@ -781,7 +936,9 @@ def alignment_machine(
             )
             unit_scores = unit_matrix @ slot_matrix.T
             phrase_scores = (
-                phrase_matrix @ slot_matrix.T if phrase_matrix.size else None
+                phrase_matrix @ slot_matrix.T
+                if phrase_matrix.size and not soft
+                else None
             )
 
             for slot_index, slot in enumerate(slot_texts):
@@ -810,28 +967,37 @@ def alignment_machine(
                             "bulletpoints",
                         )
                     ]
-                    if slot_norm in unit_ner_norms[unit_index]:
-                        signals.append((1.0, 0, "ner"))
-                    if slot_norm in unit_keybert_norms[unit_index]:
-                        signals.append((1.0, 1, "keybert"))
-                    if np.isfinite(ner_phrase_max[unit_index]):
-                        signals.append(
-                            (float(ner_phrase_max[unit_index]), 0, "ner")
-                        )
-                    if np.isfinite(keybert_phrase_max[unit_index]):
-                        signals.append(
-                            (
-                                float(keybert_phrase_max[unit_index]),
-                                1,
-                                "keybert",
+                    # Soft skills skip every exact/phrase gate — whole-
+                    # unit cosine is the only signal that competes.
+                    if not soft:
+                        if slot_norm in unit_ner_norms[unit_index]:
+                            signals.append((1.0, 0, "ner"))
+                        if slot_norm in unit_keybert_norms[unit_index]:
+                            signals.append((1.0, 1, "keybert"))
+                        if np.isfinite(ner_phrase_max[unit_index]):
+                            signals.append(
+                                (float(ner_phrase_max[unit_index]), 0, "ner")
                             )
-                        )
+                        if np.isfinite(keybert_phrase_max[unit_index]):
+                            signals.append(
+                                (
+                                    float(keybert_phrase_max[unit_index]),
+                                    1,
+                                    "keybert",
+                                )
+                            )
                     # Only floor-passing signals compete; the winner's
-                    # source is what the floor applies to.
+                    # source is what the floor applies to. Soft skills
+                    # use their deliberately lower floor.
                     passing = [
                         (value, rank, source)
                         for value, rank, source in signals
-                        if value >= EMISSION_FLOORS[source]
+                        if value
+                        >= (
+                            SOFT_SKILL_EMISSION_FLOOR
+                            if soft
+                            else EMISSION_FLOORS[source]
+                        )
                     ]
                     if not passing:
                         continue
@@ -981,6 +1147,11 @@ def _summarize_alignment(
     evidence) contributes to the coverage denominator only; a requirement
     with zero covered sub-requirements scores ``0.0``. The overall score
     is the mean of those requirement scores.
+
+    Phase 5.1, task 3: junk KeyBERT hooks are blacklisted before slots
+    are built, so this denominator only ever counts competency-bearing
+    concepts — never indicator words like ``proficiency`` or
+    ``relevant experience``.
     """
     best_alignment_by_sub_requirement: dict[tuple[str, str], float] = {}
     covered_slots: set[tuple[str, str]] = set()

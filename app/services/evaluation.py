@@ -17,6 +17,7 @@ import os
 import re
 from pathlib import Path
 
+from dotenv import load_dotenv
 from openai import OpenAI
 
 from app.models.schemas import (
@@ -25,9 +26,11 @@ from app.models.schemas import (
     RequirementItem,
 )
 
+load_dotenv()
+
 OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-DEFAULT_MODEL = "openai/gpt-4o-mini"
+DEFAULT_MODEL = os.environ.get("OPENROUTER_MODEL")
 
 SYSTEM_PROMPT = (
     "You are an expert resume reviewer judging how well a resume covers "

@@ -7,6 +7,7 @@ from fastapi import UploadFile
 
 from app.models.schemas import AlignmentEvidence
 from app.services.analysis import (
+    COVERAGE_ALPHA,
     EvidencePool,
     EvidenceUnit,
     _alignment_normalize,
@@ -17,6 +18,8 @@ from app.services.analysis import (
     build_requirement_hooks,
     decompose_requirements,
     extract_domain_entities,
+    is_junk_hook,
+    is_soft_skill,
     preprocess_for_semantic_extraction,
     requires_education_evidence,
     write_alignment_evidence,
@@ -849,3 +852,327 @@ def test_education_gate_is_a_strict_deterministic_rule():
     assert not requires_education_evidence("5+ years building ML systems")
     assert not requires_education_evidence("Experience with Python")
     assert not requires_education_evidence("Master data management")
+
+
+def test_soft_skill_retrieval_uses_cosine_only_with_lower_floor(monkeypatch):
+    class FakeEmbedding:
+        def __init__(self, vectors):
+            self.embeddings = vectors
+
+    requirement = (
+        "Excellent written, verbal, and presentation communication skills."
+    )
+    vectors = {requirement: [1.0, 0.0]}
+    monkeypatch.setattr(
+        "app.services.embeddings.embed_document",
+        lambda text: FakeEmbedding(
+            [vectors[item] for item in text.split("\n")]
+        ),
+    )
+
+    pool = EvidencePool(
+        bullets=[
+            # Cosine 0.30: passes the soft floor (0.25) but would fail
+            # the technical bullet floor (0.40).
+            EvidenceUnit(
+                text="Clear documentation for stakeholders",
+                embedding=[0.3, 0.9539392014169456],
+                keybert_phrases=[],
+                ner_entities=[],
+            ),
+            # Exact NER entity match (would be 1.0 via the exact gate)
+            # but whole-unit cosine 0.0: exact gates are disabled for
+            # soft skills, so this unit must not be retrieved.
+            EvidenceUnit(
+                text="Automated Python scripts for reporting",
+                embedding=[0.0, 1.0],
+                keybert_phrases=[],
+                ner_entities=[requirement],
+            ),
+        ],
+        education_lines=[],
+    )
+    # A decomposition is passed but must be ignored for soft skills:
+    # the slot stays the requirement itself, not the phrases.
+    alignments = alignment_machine(
+        pool,
+        [requirement],
+        requirement_subrequirements={
+            requirement: {
+                "keybert": ["presentation skills"],
+                "ner": ["presentation"],
+            }
+        },
+    )
+
+    assert [
+        (item.source, item.evidence, item.alignment) for item in alignments
+    ] == [("bulletpoints", "Clear documentation for stakeholders", 0.3)]
+    assert alignments[0].sub_requirement == requirement
+
+
+def test_soft_skill_retrieval_keeps_placeholder_when_nothing_passes(
+    monkeypatch,
+):
+    class FakeEmbedding:
+        def __init__(self, vectors):
+            self.embeddings = vectors
+
+    requirement = (
+        "Excellent written, verbal, and presentation communication skills."
+    )
+    vectors = {requirement: [1.0, 0.0]}
+    monkeypatch.setattr(
+        "app.services.embeddings.embed_document",
+        lambda text: FakeEmbedding(
+            [vectors[item] for item in text.split("\n")]
+        ),
+    )
+
+    pool = EvidencePool(
+        bullets=[
+            EvidenceUnit(
+                text="Completely unrelated line",
+                embedding=[0.0, 1.0],  # cosine 0.0 < 0.25
+                keybert_phrases=[],
+                ner_entities=[],
+            )
+        ],
+        education_lines=[],
+    )
+    alignments = alignment_machine(pool, [requirement])
+
+    # Coverage still sees the slot: one placeholder, no cited evidence.
+    assert len(alignments) == 1
+    assert alignments[0].evidence == ""
+    assert alignments[0].alignment == 0.0
+    assert alignments[0].sub_requirement == requirement
+
+
+def test_decompose_requirements_skips_soft_skill_requirements(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        "app.services.embeddings.extract_keyphrases",
+        lambda text: calls.append(text) or ["junk phrase"],
+    )
+    monkeypatch.setattr(
+        "app.services.analysis.extract_domain_entities",
+        lambda _text: {"concepts": ["junk entity"]},
+    )
+
+    soft = "Excellent written, verbal, and presentation communication skills."
+    technical = "Build machine learning APIs"
+    decomposed = decompose_requirements([soft, technical])
+
+    # Soft skills are never decomposed (no KeyBERT/NER extraction run
+    # for them); technical requirements decompose as before.
+    assert calls == [technical]
+    assert decomposed == {
+        soft: {},
+        technical: {
+            "keybert": ["junk phrase"],
+            "ner": ["junk entity"],
+        },
+    }
+
+
+def test_junk_hook_blacklist_uses_the_all_words_rule():
+    # Every word blacklisted -> the KeyBERT hook dies.
+    for hook in (
+        "relevant experience",
+        "professional work",
+        "start date",
+        "proficiency",
+        "experience",
+        "skills",
+        "problem",
+        "coursework",
+        "internships",
+        "year",
+        "new",
+    ):
+        assert is_junk_hook(hook), hook
+
+    # One surviving word keeps the hook alive.
+    for hook in (
+        "presentation communication skills",
+        "research",
+        "new data",
+        "problem solving",
+        "python tooling",
+        "team leadership",
+    ):
+        assert not is_junk_hook(hook), hook
+
+    # Tokenisation: hyphenated text is two words, no substring bleed.
+    assert not is_junk_hook("problem-solving toolkit")
+    # No substring bleed: "experienced" ≠ "experience".
+    assert not is_junk_hook("Experienced engineers")
+    assert is_junk_hook("")  # no surviving word -> junk
+
+
+def test_build_requirement_hooks_blacklists_junk_keybert_phrases(
+    monkeypatch,
+):
+    class FakeEmbedding:
+        def __init__(self, vectors):
+            self.embeddings = vectors
+
+    monkeypatch.setattr(
+        "app.services.embeddings.embed_document",
+        lambda text: FakeEmbedding(
+            [[1.0, 0.0] for _ in text.split("\n")]
+        ),
+    )
+
+    requirement = "Proficiency in Python through coursework"
+    hooks = build_requirement_hooks(
+        [requirement],
+        {
+            requirement: {
+                "keybert": ["relevant experience", "python tooling"],
+                "ner": ["professional work"],
+            }
+        },
+    )
+
+    # The junk KeyBERT phrase died; the competency phrase survived.
+    assert hooks[requirement].keybert_phrases == ["python tooling"]
+    # NER hooks are taxonomy terms — never blacklisted.
+    assert hooks[requirement].ner_entities == ["professional work"]
+
+    # All KeyBERT slots die -> the full-requirement fallback takes over.
+    all_junk = build_requirement_hooks(
+        [requirement],
+        {requirement: {"keybert": ["relevant experience", "skills"]}},
+    )
+    assert all_junk[requirement].keybert_phrases == [requirement]
+
+    # The fallback is never filtered, even when the requirement line
+    # itself is entirely junk words.
+    junk_line = build_requirement_hooks(["Professional experience"])
+    assert junk_line["Professional experience"].keybert_phrases == [
+        "Professional experience"
+    ]
+
+
+def test_alignment_machine_blacklists_junk_keybert_slots_only(
+    monkeypatch,
+):
+    class FakeEmbedding:
+        def __init__(self, vectors):
+            self.embeddings = vectors
+
+    requirement = "Proficiency in Python through coursework"
+    vectors = {
+        requirement: [1.0, 0.0, 0.0],
+        # Competency KeyBERT slot survives the blacklist.
+        "python tooling": [0.0, 1.0, 0.0],
+        # NER hooks are never blacklisted, junk-looking text or not.
+        "professional work": [0.0, 0.0, 1.0],
+        # Included only so a blacklist regression surfaces as a clean
+        # assertion failure instead of a KeyError.
+        "relevant experience": [0.0, 0.0, 1.0],
+    }
+    monkeypatch.setattr(
+        "app.services.embeddings.embed_document",
+        lambda text: FakeEmbedding(
+            [vectors[item] for item in text.split("\n")]
+        ),
+    )
+
+    pool = EvidencePool(
+        bullets=[
+            EvidenceUnit(
+                text="Built Python tooling pipelines",
+                embedding=[1.0, 0.0, 0.0],
+                keybert_phrases=[],
+                ner_entities=[],
+            ),
+            EvidenceUnit(
+                text="Python tooling examples in docs",
+                embedding=[0.0, 1.0, 0.0],
+                keybert_phrases=[],
+                ner_entities=[],
+            ),
+        ],
+        education_lines=[],
+    )
+    alignments = alignment_machine(
+        pool,
+        [requirement],
+        requirement_subrequirements={
+            requirement: {
+                "keybert": ["relevant experience", "python tooling"],
+                "ner": ["professional work"],
+            }
+        },
+    )
+
+    # Denominator = competency-bearing slots only: the junk KeyBERT
+    # slot emits no row at all, the NER slot and fallback do.
+    sub_requirements = {item.sub_requirement for item in alignments}
+    assert sub_requirements == {
+        requirement,
+        "python tooling",
+        "professional work",
+    }
+    # Each competency slot cites a distinct bullet; the NER slot is an
+    # uncovered placeholder.
+    covered = {item.sub_requirement for item in alignments if item.evidence}
+    assert covered == {requirement, "python tooling"}
+
+    matched, underrepresented, missing, score = _summarize_alignment(
+        alignments
+    )
+    # Coverage is 2/3 (not 2/4): the blacklisted slot never reaches the
+    # denominator, so the requirement still scores as matched.
+    assert score == round((2 / 3) ** COVERAGE_ALPHA, 2)
+    assert matched == [requirement]
+    assert underrepresented == [] and missing == []
+
+
+def test_soft_skill_classification_matches_vocab_word_boundaries():
+    # Real soft-skill requirements from the fixtures classify soft.
+    assert is_soft_skill(
+        "Excellent written, verbal, and presentation communication skills."
+    )
+    assert is_soft_skill(
+        "Ability to work effectively in a collaborative, "
+        "cross-functional environment."
+    )
+    assert is_soft_skill(
+        "Strong analytical and problem-solving skills with the ability "
+        "to work with large and complex datasets."
+    )
+    assert is_soft_skill(
+        "Curiosity, sound technical judgment, and the ability to "
+        "compare emerging tools."
+    )
+
+    # Technical requirements never match.
+    assert not is_soft_skill(
+        "Proficiency in Python and SQL demonstrated through coursework"
+    )
+    assert not is_soft_skill("Experience using Git or version control")
+    assert not is_soft_skill(
+        "Foundational experience with Databricks through coursework"
+    )
+    assert not is_soft_skill(
+        "Bachelor's Degree in Computer Science or a related field"
+    )
+
+
+def test_soft_skill_classification_is_word_boundary_exact():
+    # Word boundaries: no substring bleed in either direction.
+    assert not is_soft_skill("Steam engine tuning")  # team ⊄ steam
+    assert not is_soft_skill("Teamsuite deployment")  # team ⊄ teamsuite
+    assert not is_soft_skill("Curious about compilers")  # curiosity ⊄ curious
+    # ``presentations`` is listed, so both singular and plural match.
+    assert is_soft_skill("Deliver presentations to stakeholders")
+    assert is_soft_skill("Presentation layer communication")
+    # Hyphenated vocab terms match unhyphenated text and vice versa.
+    assert is_soft_skill("cross functional collaboration required")
+    assert is_soft_skill("Cross-Functional Team Environment")
+    # An empty requirement never matches.
+    assert not is_soft_skill("")

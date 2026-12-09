@@ -307,11 +307,14 @@ def main() -> int:
                     population[arm].get(_classify(score), 0) + 1
                 )
 
-    # ---- Sanity: arm A's overall mean matches production scoring ------
-    print("== Sanity check: arm A vs _summarize_alignment ==")
+    # ---- Sanity: arm C3 reproduces production scoring --------------
+    # Arm A is the retired all-slot rule; production has been C3 since
+    # ccd0b0f, so arm A mismatches by construction (its table row stays
+    # as a comparison arm). The C3 arm must reproduce production.
+    print("== Sanity check: arm C3 vs _summarize_alignment ==")
     for case in cases:
         req_scores = [
-            scores[(cid, req)]["A"]
+            scores[(cid, req)]["C3"]
             for cid, req in arm_a_scores
             if cid == case["case_id"]
         ]
@@ -323,7 +326,7 @@ def main() -> int:
         )
         case_id = case["case_id"]
         print(
-            f"  {case_id:40s} armA={arm_a_mean:.2f}  "
+            f"  {case_id:40s} armC3={arm_a_mean:.2f}  "
             f"prod={baseline_scores[case_id]:.2f}  {status}"
         )
 

@@ -106,7 +106,11 @@ script with reasons):
 
 - **Adopted: C3** — `score = mean(best over covered slots) × coverage^0.3`,
   zero covered slots still `0.0`. Implemented as `COVERAGE_ALPHA = 0.3` in
-  `_summarize_alignment` (`app/services/analysis.py`).
+  `_summarize_alignment` (`app/services/analysis.py`). **Denominator contains
+  only competency-bearing concepts** (Phase 5.1): junk KeyBERT slots are
+  blacklisted and soft-skill slots collapse to the requirement itself before
+  rows are emitted, so indicator words like `proficiency` never count against
+  coverage.
 - Label accuracy: A 10/20, C5 10/20 (both by classifying almost everything
   `missing` — 9/10 present requirements misclassified), **C3 9/20** with the
   best failure balance (6 present→missing, 5 absent→not-missing), B (α=0) 9/20
@@ -707,7 +711,62 @@ calls) and `OPENROUTER_MODEL` (defaults to `openai/gpt-4o-mini`).
       (no key → no calls → no file), API/parse-error fail-soft,
       filename sanitisation, evidence filtering.
 
-### Phase 5.5 — LLM Refinement Layer (no API key required)
+## Phase 5.1 - Refine Alignment Layer — complete
+- [x] Classify requirements as `technical` or `soft skill`
+      Deterministic `SOFT_SKILL_VOCAB` (~30 terms, word-boundary match) in
+      `app/services/analysis.py` → `is_soft_skill()`, no LLM. Soft-skill
+      requirements skip KeyBERT/NER decomposition and every exact/phrase gate:
+      whole-unit cosine only, floor `SOFT_SKILL_EMISSION_FLOOR = 0.25`,
+      placeholder row kept when nothing passes. Technical path unchanged.
+- [x] Clean up retrieval hooks to only include hooks that will attract the correct signals
+      `JUNK_HOOK_WORDS` blacklist (18 industry-consistent junk words) with the
+      **all-words rule** (`is_junk_hook`): a KeyBERT hook dies only when *every*
+      word is blacklisted, so `relevant experience`/`professional work` die while
+      `presentation communication skills`/`research` survive. KeyBERT hooks of
+      technical requirements only — NER hooks are taxonomy terms, never junk —
+      and the full-requirement fallback hook is never filtered.
+- [x] Coverage denominator = competency-bearing concepts only: blacklisted and
+      soft-skill-collapsed slots never emit rows, so C3's denominator can only
+      contain competency-bearing concepts (see the C3 note under R1).
+
+**Measured drift (2026-12-08, Phase 5.1 tasks 1–5 vs the post-4R baseline):**
+
+Harness `scripts/score_experiment.py` (20 hand labels, 5 fixtures):
+
+| arm | baseline | after 5.1 |
+| --- | --- | --- |
+| **C3 (production)** | **10/20** | **12/20** |
+| A | 10/20 | 10/20 |
+| B | 10/20 | 10/20 |
+| C5 | 10/20 | 11/20 |
+| D2 | 11/20 | 11/20 |
+| D3 | 12/20 | 12/20 |
+
+- C3 classification counts across all 41 requirements: **2/25/14 → 2/22/17**
+  (matched/under/missing); current failure balance 2 present→missing,
+  6 absent→not-missing. C3 now ties D3 for best accuracy.
+- The sanity check compared arm A (retired all-slot rule) against
+  production C3 and has mismatched by construction since `ccd0b0f`
+  adopted C3; it now compares **arm C3 vs `_summarize_alignment`** —
+  OK on all five cases (harness change in this task).
+
+Demo (`scripts/demo.py`, all 5 fixtures):
+
+| case | rows | score | matched/under/missing |
+| --- | --- | --- | --- |
+| `genai_engineer_python` | 26 → 23 | 0.53 → 0.50 | 0/0/2 → 0/2/1 |
+| `data_scientist_altera` | 66 → 54 | 0.47 → 0.48 | 0/5/2 → 0/4/3 |
+| `ai_engineer_memverge` | 73 → 67 | 0.47 → 0.45 | 1/5/5 → 1/5/5 |
+| `machine_learning_engineer_rzr_global` | 132 → 119 | 0.54 → 0.52 | 1/9/2 → 1/7/4 |
+| `ai_data_science_engineer_i` | 107 → 103 | 0.47 → 0.47 | 0/4/4 → 0/4/4 |
+
+Rows drop ~5–18 % — junk KeyBERT slots and soft-skill decomposition slots no
+longer enter the slot set (the coverage denominator now holds only
+competency-bearing concepts). Scores move ≤0.03; label accuracy improves.
+**Drift accepted** (Q9). Altera evidence/improvement-action artefacts assessed
+separately by Bhuvan.
+
+### Phase 5.2 — LLM Refinement Layer (no API key required)
 - [ ] New `app/services/refinement.py` with a `RefinementProvider` interface.
 - [ ] `LocalGroundedProvider` — the default. Rewrites by promoting requirement terms
       *already present* in the bullet. Adds no facts, so the no-hallucination rule
