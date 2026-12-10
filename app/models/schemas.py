@@ -70,6 +70,71 @@ class ImprovementResult(BaseModel):
     explanations: list[str] = []
     actions: list[ImprovementAction] = Field(default_factory=list)
 
+
+class RequirementAssessment(BaseModel):
+    """Phase 5 LLM verdict for one requirement (Phase 5.5 overlay).
+
+    Carried into a refinement plan only when the action layer ran (an
+    ``OPENROUTER_API_KEY`` is set); the planner is fully functional
+    with it absent — fail-soft like every Phase 5 artefact.
+    """
+
+    coverage: Literal["matched", "underrepresented", "missing"]
+    recommended_action: Literal[
+        "add_evidence", "strengthen", "reword", "remove", "reinforce"
+    ]
+    reasoning: str
+    # True when this bullet appears in the action's supporting_evidence.
+    bullet_endorsed: bool
+
+
+class RequirementSupport(BaseModel):
+    """One resume bullet's support for one requirement (Phase 5.5).
+
+    Planning only — records how strongly the bullet backs the
+    requirement and what a future rewrite should do about it.
+    ``disposition`` is decided by the deterministic C3 verdict alone
+    (``matched`` → ``preserve``, otherwise ``strengthen``); the
+    independent LLM verdict overlays it in ``assessment`` without
+    changing the disposition.
+    """
+
+    requirement: str
+    # Best retrieval cosine across this bullet's rows for the requirement.
+    alignment: float
+    exact_match: bool
+    # Deterministic C3 coverage verdict for the requirement.
+    coverage: Literal["matched", "underrepresented", "missing"]
+    disposition: Literal["preserve", "strengthen"]
+    assessment: RequirementAssessment | None = None
+    # Other resume bullets backing the same requirement.
+    also_supported_by: list[str] = Field(default_factory=list)
+
+
+class RefinementPlan(BaseModel):
+    """A bullet-centric refinement plan (Phase 5.5).
+
+    The sole input to the future LLM rewrite stage: a rewrite must not
+    weaken anything in ``preserve_requirements`` and should strengthen
+    where listed. No rewritten text is produced by this phase.
+    """
+
+    bullet: str
+    # Empty for a bullet that supports no requirement (future
+    # remove/reword candidate — still listed, per the artefact spec).
+    supported_requirements: list[RequirementSupport] = Field(
+        default_factory=list
+    )
+    preserve_requirements: list[str] = Field(default_factory=list)
+    strengthen_requirements: list[str] = Field(default_factory=list)
+
+
+class RefinementPlanResult(BaseModel):
+    """All refinement plans for one analysis (Phase 5.5 artefact root)."""
+
+    case_id: str = "adhoc"
+    plans: list[RefinementPlan] = Field(default_factory=list)
+
 class AnalyzeResponse(BaseModel):
     analysis: AnalysisResult
     improvements: ImprovementResult

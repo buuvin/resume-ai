@@ -23,6 +23,7 @@ from app.services.evaluation import (
     group_evidence_by_requirement,
 )
 from app.services.ingestion import extract_upload_text
+from app.services.planning import build_refinement_plans, write_refinement_plans
 from app.services.requirements import ExtractedRequirements, extract_requirements
 
 router = APIRouter()
@@ -104,6 +105,18 @@ def build_response(
         role_context=job_description_text[:600],
         evidence_by_requirement=evidence_by_requirement,
         case_id=case_id,
+    )
+    # Phase 5.5 planning layer: invert requirements -> bullets into
+    # bullet-centric refinement plans (planning only — no rewriting).
+    # Deterministic and always written, so the artefact exists with or
+    # without an API key; the LLM assessment is an optional overlay.
+    write_refinement_plans(
+        build_refinement_plans(
+            analysis,
+            getattr(bullet_similarity, "resume_bullets", []),
+            actions,
+            case_id=case_id,
+        )
     )
     if analysis.missing_skills:
         top_gap_list = ", ".join(analysis.missing_skills[:3])

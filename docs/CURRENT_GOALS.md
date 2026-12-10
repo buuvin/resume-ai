@@ -12,9 +12,10 @@ Read this file for what is true *today*.
 ## Immediate next steps — Phase 5.2
 
 **Phase 0, 1, 2, 2.5, 3 are complete and committed. Phase 4R (the pivot below)
-is complete and committed (`ca24756`, `1e0bdfd`). Phase 5 (`cd2df8b`) and
-Phase 5.1 (`3229bed`) are complete, committed and pushed — see *Phase 5* and
-*Phase 5.1* below.**
+is complete and committed (`ca24756`, `1e0bdfd`). Phase 5 (`cd2df8b`),
+Phase 5.1 (`3229bed`) and Phase 5.5 (refinement planning layer, committed
+with this update) are complete and pushed — see *Phase 5*, *Phase 5.1* and
+*Phase 5.5* below.**
 
 Phase 0 (`b014ec8`) unblocked the build. Phase 1 (`1ba0f94`, `68d999e`) fixed the
 resume evidence pool. Phase 2 rebuilt the alignment machine (per-source similarity
@@ -197,13 +198,14 @@ old all-slot mean.
 | File ingestion (PDF / DOCX / TXT / MD / RTF) | `app/services/ingestion.py` |
 | API routes | `app/routes/analyze.py` |
 | Phase 5 action layer (OpenRouter) | `app/services/evaluation.py` |
+| Phase 5.5 refinement planning (bullet-centric inversion) | `app/services/planning.py` |
 | App + static serving | `app/main.py` |
 | Request/response models | `app/models/schemas.py` |
 | Frontend demo | `app/static/index.html`, `app/static/app.js`, `app/static/styles.css` |
-| Tests | `tests/test_analyze.py`, `tests/test_embeddings.py`, `tests/test_evaluation.py`, `tests/test_optimization.py`, `tests/test_requirements.py`, `tests/test_section_parsing.py` |
+| Tests | `tests/test_analyze.py`, `tests/test_embeddings.py`, `tests/test_evaluation.py`, `tests/test_optimization.py`, `tests/test_planning.py`, `tests/test_requirements.py`, `tests/test_section_parsing.py` |
 | Job-description fixtures (ground truth) | `input/job_description_cases.json` |
 | Reference resume | `input/Bhuvan_Balagar_Resume-1.pdf` |
-| Analysis artefacts (git-ignored) | `output/alignment_evidence.json`, `output/resume_evidence.json`, `output/improvement_action_<case_id>.json` |
+| Analysis artefacts (git-ignored) | `output/alignment_evidence.json`, `output/resume_evidence.json`, `output/improvement_action_<case_id>.json`, `output/refinement_plan_<case_id>.json` |
 | Environment spec | `environment.yml`, `requirements.txt` |
 | Environment bootstrap script | `scripts/setup_env.sh` |
 | Demo runner | `scripts/demo.py` |
@@ -214,10 +216,11 @@ old all-slot mean.
 
 ## Current repository status
 
-- Branch `main`, tracking `origin/main`, up to date. Last code commits:
-  `cd2df8b` *feat: Phase 5 OpenRouter LLM action layer* and `3229bed`
-  *feat: Phase 5.1 soft-skill retrieval path and hook blacklist* — both
-  pushed (with `ca24756`, `1e0bdfd` already on the remote).
+- Branch `main`, tracking `origin/main`. Last code commits: `cd2df8b`
+  *feat: Phase 5 OpenRouter LLM action layer*, `3229bed` *feat: Phase 5.1
+  soft-skill retrieval path and hook blacklist* (both pushed), plus the
+  Phase 5.5 refinement planning layer committed together with this
+  documentation update.
 - **Phase 0 is complete** (`b014ec8`) — test collection unblocked, `en_core_web_sm`
   pinned into the Docker image, `pyproject.toml` added, whitespace-only diffs stripped.
 - **Phase 1 is complete** (`1ba0f94`, `68d999e`) — PDF line-wrap fragments are joined
@@ -242,14 +245,15 @@ old all-slot mean.
   against fixture ground truth at recall 1.000 / precision 1.000 for both groups;
   `parse_sections` hardened so bullet lines are never headings. Verified: demo 5/5
   non-zero (previously 4 of 5 at zero rows).
-- **73 tests pass** in the conda development environment (six modules;
+- **79 tests pass** in the conda development environment (seven modules;
   `ruff check .` clean).
 - **The development environment is a conda env, not Docker.** See *Environment setup*.
   The Docker build is reserved for the final MVP (Phase 9).
 - The remaining substantive work is **Phase 5.2 onward** (refinement layer,
   frontend, docs, polish) — see *Immediate next steps* at the top
-  of this file. Phase 5 (the OpenRouter action layer) and Phase 5.1 (soft-skill
-  retrieval path + hook blacklist) are **implemented**. The R1
+  of this file. Phase 5 (the OpenRouter action layer), Phase 5.1 (soft-skill
+  retrieval path + hook blacklist) and Phase 5.5 (refinement planning layer)
+  are **implemented**. The R1
   slot-dilution decision is **resolved** (C3 scoring); remaining
   open decisions are listed under *Open decisions*.
 
@@ -340,14 +344,15 @@ chips, KeyBERT phrases, domain entities, and a stub improvement summary.
 
 ### Tests
 
-Six modules, 73 tests, covering the endpoint, upload ingestion, section parsing,
+Seven modules, 79 tests, covering the endpoint, upload ingestion, section parsing,
 heading/subheader preprocessing, embeddings, KeyBERT wiring, bullet joining, normalisation,
 alignment-machine retrieval (gates, floors, cap, education gate, dedup, soft-skill
-path, junk-hook blacklist), the Phase 5 action layer (mocked client), a fixture-driven
-run over all five job descriptions, and the
+path, junk-hook blacklist), the Phase 5 action layer (mocked client), the Phase 5.5
+refinement planner (inversion, dispositions, fail-soft overlay, artefact writer), a
+fixture-driven run over all five job descriptions, and the
 requirement extractor's recall/precision against that same fixture's ground truth.
 
-> All 73 tests pass as of Phase 5.1 (verified 2026-12-09); `ruff check .` clean.
+> All 79 tests pass as of Phase 5.5 (verified 2026-12-09); `ruff check .` clean.
 
 ---
 
@@ -780,6 +785,60 @@ longer enter the slot set (the coverage denominator now holds only
 competency-bearing concepts). Scores move ≤0.03; label accuracy improves.
 **Drift accepted** (Q9). Altera evidence/improvement-action artefacts assessed
 separately by Bhuvan.
+
+### Phase 5.5 — Resume Refinement Planning Layer — implemented (planning only)
+
+**Executes before Phase 5.2 despite the numbering** — it produces the sole
+input to that future rewrite stage. No resume text is modified and no LLM
+rewriting occurs; the phase only writes structured, inspectable plans.
+
+Inverts the requirement → evidence relationship into bullet-centric plans
+(`app/services/planning.py` → `build_refinement_plans` /
+`write_refinement_plans`, wired into `build_response`):
+
+- **Inputs — no new retrieval, no new LLM calls:** alignment rows
+  (`AlignmentEvidence`), the deterministic C3 verdict per requirement
+  (`matched/under/missing_skills`), the Phase 5 `ImprovementAction`s when
+  present, and the bullet universe (`bullet_similarity.resume_bullets` —
+  the same strings the evidence pool was built from).
+- **Link rule:** a row links its `evidence` string to its requirement only
+  when that string is one of the resume bullets. Education/certification
+  lines are citable evidence but never rewrite targets; placeholder rows
+  (`evidence=""`) never link.
+- **Best row per (bullet, requirement)** with a tie-break preferring the
+  exact row, so `exact_match` survives a 1.0 tie.
+- **Disposition — C3 is the field of record:** `matched` → `preserve`
+  (a rewrite must not weaken it), `underrepresented`/`missing` →
+  `strengthen` (rewrite target). The LLM verdict overlays in `assessment`
+  (`coverage`, `recommended_action`, `reasoning`, `bullet_endorsed`) and
+  **never changes the disposition** — the two verdicts stay independent,
+  as elsewhere in the project.
+- **Fail-soft:** without an API key the plans are identical with
+  `assessment: null` everywhere — the artefact needs no key.
+- **Every resume bullet gets a plan.** Bullets supporting nothing get
+  empty `preserve`/`strengthen` lists (future remove/reword candidates);
+  `also_supported_by` records the other bullets backing each requirement,
+  so a rewrite can see cross-bullet dependencies before touching one.
+- Preferred requirements never appear (no alignment rows) — consistent
+  with scoring being required-only.
+
+Schema additions (additive only, `app/models/schemas.py`):
+`RequirementAssessment`, `RequirementSupport`, `RefinementPlan`,
+`RefinementPlanResult`.
+
+Artefact: **`output/refinement_plan_<case_id>.json`** — written on every
+run (slugified filename, same sanitisation as the action writer).
+
+- [x] Schemas — `RequirementAssessment`, `RequirementSupport`,
+      `RefinementPlan`, `RefinementPlanResult`.
+- [x] `app/services/planning.py` — `build_refinement_plans` (inversion,
+      C3 disposition, LLM overlay, fail-soft) + `write_refinement_plans`.
+- [x] Route wiring in `build_response` — plans built after the action
+      layer, always written, `AnalyzeResponse` unchanged.
+- [x] Tests — `tests/test_planning.py` (6): inversion/dedup + exact
+      tie-break, C3 disposition rule, LLM overlay never overrides C3 +
+      fail-soft parity, unlinked bullets, education/placeholder exclusion,
+      writer round-trip + filename sanitisation.
 
 ### Phase 5.2 — LLM Refinement Layer (no API key required)
 - [ ] New `app/services/refinement.py` with a `RefinementProvider` interface.
