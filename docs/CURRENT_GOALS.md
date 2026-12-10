@@ -9,11 +9,12 @@ Read this file for what is true *today*.
 
 ---
 
-## Immediate next steps — Phase 5.5
+## Immediate next steps — Phase 5.2
 
 **Phase 0, 1, 2, 2.5, 3 are complete and committed. Phase 4R (the pivot below)
-is complete and committed (`ca24756`, `1e0bdfd`). Phase 5 implementation is
-complete and committed — see *Phase 5* below.**
+is complete and committed (`ca24756`, `1e0bdfd`). Phase 5 (`cd2df8b`) and
+Phase 5.1 (`3229bed`) are complete, committed and pushed — see *Phase 5* and
+*Phase 5.1* below.**
 
 Phase 0 (`b014ec8`) unblocked the build. Phase 1 (`1ba0f94`, `68d999e`) fixed the
 resume evidence pool. Phase 2 rebuilt the alignment machine (per-source similarity
@@ -35,7 +36,8 @@ What the machine does now (evidence-first retrieval, recall only — judging
 strength is Phase 5's job, now landed in the action layer):
 
 1. Required/preferred extraction unchanged (Phase 3).
-2. Requirements decompose via KeyBERT/NER; the **general requirement embedding**
+2. Requirements decompose via KeyBERT/NER — except soft-skill requirements,
+   which never decompose (Phase 5.1); the **general requirement embedding**
    is stored as an extra hook (`build_requirement_hooks`).
 3. Resume evidence is collected per bullet/section line with embeddings +
    KeyBERT + NER into an `EvidencePool` (`build_evidence_pool`); education and
@@ -180,9 +182,9 @@ ruff check .
 
 `scripts/demo.py` runs all five fixture job descriptions against the reference resume
 and prints the summary table. All five rows are non-zero since Phase 3; current
-scores are 0.47–0.54 under the C3 rule after the Phase 4R pivot (drift table in
-the pivot record at the top of this file), not the 0.09–0.24 of the old all-slot
-mean.
+scores are 0.45–0.52 under the C3 rule after Phase 5.1 (drift tables in the
+Phase 4R pivot record above and the Phase 5.1 section), not the 0.09–0.24 of the
+old all-slot mean.
 
 ---
 
@@ -194,27 +196,28 @@ mean.
 | Embeddings, KeyBERT, bullet similarity | `app/services/embeddings.py` |
 | File ingestion (PDF / DOCX / TXT / MD / RTF) | `app/services/ingestion.py` |
 | API routes | `app/routes/analyze.py` |
+| Phase 5 action layer (OpenRouter) | `app/services/evaluation.py` |
 | App + static serving | `app/main.py` |
 | Request/response models | `app/models/schemas.py` |
 | Frontend demo | `app/static/index.html`, `app/static/app.js`, `app/static/styles.css` |
-| Tests | `tests/test_analyze.py`, `tests/test_embeddings.py`, `tests/test_optimization.py`, `tests/test_section_parsing.py` |
+| Tests | `tests/test_analyze.py`, `tests/test_embeddings.py`, `tests/test_evaluation.py`, `tests/test_optimization.py`, `tests/test_requirements.py`, `tests/test_section_parsing.py` |
 | Job-description fixtures (ground truth) | `input/job_description_cases.json` |
 | Reference resume | `input/Bhuvan_Balagar_Resume-1.pdf` |
 | Analysis artefacts (git-ignored) | `output/alignment_evidence.json`, `output/resume_evidence.json`, `output/improvement_action_<case_id>.json` |
 | Environment spec | `environment.yml`, `requirements.txt` |
 | Environment bootstrap script | `scripts/setup_env.sh` |
 | Demo runner | `scripts/demo.py` |
+| Scoring harness (20 hand labels) | `scripts/score_experiment.py` |
 | Docker build context rules | `.dockerignore` |
 
 ---
 
 ## Current repository status
 
-- Branch `main`, tracking `origin/main`. Last code commits: `ca24756`
-  *feat: pivot Phase 4R to evidence-first retrieval pipeline* and
-  `1e0bdfd` *fix: exact_match uses word-boundary containment*. Phase 5
-  (OpenRouter action layer) is implemented and committed together with
-  this documentation update.
+- Branch `main`, tracking `origin/main`, up to date. Last code commits:
+  `cd2df8b` *feat: Phase 5 OpenRouter LLM action layer* and `3229bed`
+  *feat: Phase 5.1 soft-skill retrieval path and hook blacklist* — both
+  pushed (with `ca24756`, `1e0bdfd` already on the remote).
 - **Phase 0 is complete** (`b014ec8`) — test collection unblocked, `en_core_web_sm`
   pinned into the Docker image, `pyproject.toml` added, whitespace-only diffs stripped.
 - **Phase 1 is complete** (`1ba0f94`, `68d999e`) — PDF line-wrap fragments are joined
@@ -239,12 +242,14 @@ mean.
   against fixture ground truth at recall 1.000 / precision 1.000 for both groups;
   `parse_sections` hardened so bullet lines are never headings. Verified: demo 5/5
   non-zero (previously 4 of 5 at zero rows).
-- **65 tests pass** in the conda development environment.
+- **73 tests pass** in the conda development environment (six modules;
+  `ruff check .` clean).
 - **The development environment is a conda env, not Docker.** See *Environment setup*.
   The Docker build is reserved for the final MVP (Phase 9).
-- The remaining substantive work is **Phase 5.5 onward** (refinement layer,
+- The remaining substantive work is **Phase 5.2 onward** (refinement layer,
   frontend, docs, polish) — see *Immediate next steps* at the top
-  of this file. Phase 5 (the OpenRouter action layer) is **implemented**. The R1
+  of this file. Phase 5 (the OpenRouter action layer) and Phase 5.1 (soft-skill
+  retrieval path + hook blacklist) are **implemented**. The R1
   slot-dilution decision is **resolved** (C3 scoring); remaining
   open decisions are listed under *Open decisions*.
 
@@ -291,11 +296,17 @@ mean.
   the winning gate's `EMISSION_FLOORS` entry are never emitted, evidence is
   de-duplicated within a requirement, each sub-requirement keeps at most 10 rows,
   and every sub-requirement without a surviving citation gets a placeholder row
-  (`evidence=""`). Only pool strings are citable.
-- **Scoring** (`_summarize_alignment`): best alignment per sub-requirement → mean
-  across *all* of a requirement's sub-requirements (uncovered ones count as `0.0`) →
-  `matched` (≥ 0.70), `underrepresented` (0.45–0.70), `missing` (< 0.45);
-  `alignment_score` = mean of the per-requirement scores.
+  (`evidence=""`). Only pool strings are citable. Phase 5.1 refinement:
+  soft-skill requirements (`is_soft_skill`) skip decomposition and all exact
+  gates (whole-unit cosine from `SOFT_SKILL_EMISSION_FLOOR = 0.25` only), and
+  junk KeyBERT hooks (`is_junk_hook`, all-words blacklist) never become slots.
+- **Scoring** (`_summarize_alignment`, C3): best alignment per sub-requirement →
+  mean across a requirement's *covered* sub-requirements × `coverage^0.3`
+  (`COVERAGE_ALPHA = 0.3`; uncovered placeholders count in the denominator
+  only) → `matched` (≥ 0.70), `underrepresented` (0.45–0.70), `missing`
+  (< 0.45); `alignment_score` = mean of the per-requirement scores. The
+  denominator only ever holds competency-bearing concepts (Phase 5.1:
+  junk KeyBERT slots blacklisted, soft-skill slots collapsed).
 - **Extraction preprocessing** (`preprocess_for_semantic_extraction`): heading lines and
   `Label: value` subheader labels are removed before NER and KeyBERT run, so document
   furniture cannot rank as salient keyphrases.
@@ -315,7 +326,7 @@ mean.
 | `/health` | GET | — | `{"status": "ok"}` |
 | `/analyze` | POST | JSON `AnalyzeRequest` | implemented |
 | `/analyze-upload` | POST | multipart form (text and/or files) | implemented |
-| `/optimize` | POST | — | **planned** (Phase 5.5) |
+| `/optimize` | POST | — | **planned** (Phase 5.2) |
 
 `AnalyzeRequest` = `resume_text`, `job_description_text`, optional `supplemental_text`.
 `AnalyzeResponse` = `{ analysis: AnalysisResult, improvements: ImprovementResult }`.
@@ -329,13 +340,14 @@ chips, KeyBERT phrases, domain entities, and a stub improvement summary.
 
 ### Tests
 
-Five modules, 55 tests, covering the endpoint, upload ingestion, section parsing,
+Six modules, 73 tests, covering the endpoint, upload ingestion, section parsing,
 heading/subheader preprocessing, embeddings, KeyBERT wiring, bullet joining, normalisation,
-alignment-machine retrieval (gates, floors, cap, education gate, dedup), a fixture-driven
+alignment-machine retrieval (gates, floors, cap, education gate, dedup, soft-skill
+path, junk-hook blacklist), the Phase 5 action layer (mocked client), a fixture-driven
 run over all five job descriptions, and the
 requirement extractor's recall/precision against that same fixture's ground truth.
 
-> All 55 tests pass as of the Phase 4R retrieval pivot (verified 2026-12-04).
+> All 73 tests pass as of Phase 5.1 (verified 2026-12-09); `ruff check .` clean.
 
 ---
 
@@ -471,8 +483,9 @@ anything outside the taxonomy.
 ### 6. Smaller items
 
 - `black` and `ruff` are in `requirements.txt`; `ruff` is the one worth keeping.
-- `python-dotenv` is installed but unused (env vars are read directly via `os.environ`);
-  `openai` is the Phase 5 OpenRouter client (`app/services/evaluation.py`).
+- `python-dotenv` is used by `app/services/evaluation.py`: `load_dotenv()`
+  reads the gitignored `.env` (`OPENROUTER_API_KEY`, `OPENROUTER_MODEL`);
+  `openai` is the Phase 5 OpenRouter client.
 - `pypdf2` is unused (`pdfplumber` handles PDFs).
 - `output/` is git-ignored, so analysis artefacts are not versioned. Regenerate them
   with `python scripts/demo.py`.
@@ -666,7 +679,9 @@ Ordered by dependency. Phases 0–3 make the pipeline *correct*; 4–6 make it *
 
 Transport is the existing `openai` package pointed at OpenRouter via
 `base_url` (no new dependency). Env vars: `OPENROUTER_API_KEY` (required for
-calls) and `OPENROUTER_MODEL` (defaults to `openai/gpt-4o-mini`).
+calls) and `OPENROUTER_MODEL` (no hardcoded default — set it explicitly).
+Both are read from the process environment or from the **gitignored `.env`**
+via `load_dotenv()` at module import (`evaluation.py`).
 
 - [x] OpenRouter connection in `app/services/evaluation.py` (`_build_client`).
       API key + model provided by env once code is in place.
@@ -711,7 +726,7 @@ calls) and `OPENROUTER_MODEL` (defaults to `openai/gpt-4o-mini`).
       (no key → no calls → no file), API/parse-error fail-soft,
       filename sanitisation, evidence filtering.
 
-## Phase 5.1 - Refine Alignment Layer — complete
+### Phase 5.1 — Refine Alignment Layer — complete (`3229bed`)
 - [x] Classify requirements as `technical` or `soft skill`
       Deterministic `SOFT_SKILL_VOCAB` (~30 terms, word-boundary match) in
       `app/services/analysis.py` → `is_soft_skill()`, no LLM. Soft-skill
@@ -915,8 +930,9 @@ python -c "import spacy; spacy.load('en_core_web_sm'); print('OK')"
   reuse the cached model (`lru_cache` on `get_embedding_model`).
 - Environment variables: set `OPENROUTER_API_KEY` to enable the Phase 5 action
   layer (`output/improvement_action_<case_id>.json` + `improvements.actions`);
-  without it the route fails soft with `actions=[]`. Optionally set
-  `OPENROUTER_MODEL` (default `openai/gpt-4o-mini`). The Phase 5.5 local
+  without it the route fails soft with `actions=[]`. Set `OPENROUTER_MODEL`
+  too — there is no hardcoded default (the local `.env`, gitignored, carries
+  both and is read by `load_dotenv()`). The Phase 5.2 local
   refinement provider needs nothing.
 - `output/` is git-ignored and regenerated by `python scripts/demo.py`.
 
