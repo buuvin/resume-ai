@@ -348,7 +348,8 @@ Seven modules, 79 tests, covering the endpoint, upload ingestion, section parsin
 heading/subheader preprocessing, embeddings, KeyBERT wiring, bullet joining, normalisation,
 alignment-machine retrieval (gates, floors, cap, education gate, dedup, soft-skill
 path, junk-hook blacklist), the Phase 5 action layer (mocked client), the Phase 5.5
-refinement planner (inversion, dispositions, fail-soft overlay, artefact writer), a
+refinement planner (inversion, score-derived preserve/strengthen lists,
+fail-soft overlay, artefact writer), a
 fixture-driven run over all five job descriptions, and the
 requirement extractor's recall/precision against that same fixture's ground truth.
 
@@ -797,22 +798,28 @@ Inverts the requirement → evidence relationship into bullet-centric plans
 `write_refinement_plans`, wired into `build_response`):
 
 - **Inputs — no new retrieval, no new LLM calls:** alignment rows
-  (`AlignmentEvidence`), the deterministic C3 verdict per requirement
-  (`matched/under/missing_skills`), the Phase 5 `ImprovementAction`s when
-  present, and the bullet universe (`bullet_similarity.resume_bullets` —
-  the same strings the evidence pool was built from).
+  (`AlignmentEvidence`), the deterministic C3 score per requirement
+  (`requirement_scores` in `app/services/analysis.py` — the same
+  arithmetic behind `alignment_score`), the Phase 5 `ImprovementAction`s
+  when present, and the bullet universe
+  (`bullet_similarity.resume_bullets` — the same strings the evidence
+  pool was built from).
 - **Link rule:** a row links its `evidence` string to its requirement only
   when that string is one of the resume bullets. Education/certification
   lines are citable evidence but never rewrite targets; placeholder rows
   (`evidence=""`) never link.
 - **Best row per (bullet, requirement)** with a tie-break preferring the
   exact row, so `exact_match` survives a 1.0 tie.
-- **Disposition — C3 is the field of record:** `matched` → `preserve`
-  (a rewrite must not weaken it), `underrepresented`/`missing` →
-  `strengthen` (rewrite target). The LLM verdict overlays in `assessment`
+- **C3 contributes a number, not a label:** each support carries
+  `requirement_score` (the raw C3 score). The plan-level
+  `preserve_requirements` / `strengthen_requirements` lists are derived
+  from it — `≥ 0.70` → `preserve` (a rewrite must not weaken it),
+  otherwise `strengthen` (rewrite target) — bucketed exactly like the
+  `matched/under/missing` chips. The LLM verdict overlays in `assessment`
   (`coverage`, `recommended_action`, `reasoning`, `bullet_endorsed`) and
-  **never changes the disposition** — the two verdicts stay independent,
-  as elsewhere in the project.
+  **never changes the score or the lists** — the two verdicts stay
+  independent, as elsewhere in the project. `coverage` is now the LLM's
+  field alone; no two keys in the artefact compete for the word.
 - **Fail-soft:** without an API key the plans are identical with
   `assessment: null` everywhere — the artefact needs no key.
 - **Every resume bullet gets a plan.** Bullets supporting nothing get
@@ -832,13 +839,15 @@ run (slugified filename, same sanitisation as the action writer).
 - [x] Schemas — `RequirementAssessment`, `RequirementSupport`,
       `RefinementPlan`, `RefinementPlanResult`.
 - [x] `app/services/planning.py` — `build_refinement_plans` (inversion,
-      C3 disposition, LLM overlay, fail-soft) + `write_refinement_plans`.
+      score-derived preserve/strengthen lists, LLM overlay, fail-soft)
+      + `write_refinement_plans`.
 - [x] Route wiring in `build_response` — plans built after the action
       layer, always written, `AnalyzeResponse` unchanged.
 - [x] Tests — `tests/test_planning.py` (6): inversion/dedup + exact
-      tie-break, C3 disposition rule, LLM overlay never overrides C3 +
-      fail-soft parity, unlinked bullets, education/placeholder exclusion,
-      writer round-trip + filename sanitisation.
+      tie-break, C3 score → preserve/strengthen rule, LLM overlay never
+      overrides the lists + fail-soft parity, unlinked bullets,
+      education/placeholder exclusion, writer round-trip + filename
+      sanitisation.
 
 ### Phase 5.2 — LLM Refinement Layer (no API key required)
 - [ ] New `app/services/refinement.py` with a `RefinementProvider` interface.

@@ -24,6 +24,7 @@ from app.models.schemas import (
     RequirementAssessment,
     RequirementSupport,
 )
+from app.services.analysis import MATCHED_ALIGNMENT_THRESHOLD, requirement_scores
 from app.services.evaluation import _slugify
 
 OUTPUT_DIR = Path(__file__).resolve().parents[2] / "output"
@@ -46,18 +47,13 @@ def build_refinement_plans(
     support no requirement (empty support lists — future remove/reword
     candidates).
     """
-    # Deterministic C3 verdict per requirement: the field of record for
-    # disposition. Requirements with rows always appear in exactly one
-    # of these lists; the ``missing`` default below is conservative
-    # (strengthen rather than preserve) for any anomaly.
-    coverage: dict[str, str] = {}
-    for label, requirements in (
-        ("matched", analysis.matched_skills),
-        ("underrepresented", analysis.underrepresented_skills),
-        ("missing", analysis.missing_skills),
-    ):
-        for requirement in requirements:
-            coverage[requirement] = label
+    # Deterministic C3 score per requirement (same arithmetic as
+    # AnalysisResult.alignment_score, per requirement). The plan-level
+    # preserve/strengthen lists are derived from it by the 0.70
+    # threshold; requirements with rows always appear in exactly one of
+    # the lists. The 0.0 default below is conservative (strengthen
+    # rather than preserve) for any anomaly.
+    scores = requirement_scores(analysis.alignment_evidence)
 
     actions_by_requirement = {
         action.requirement: action for action in (actions or [])
@@ -86,7 +82,10 @@ def build_refinement_plans(
     for bullet in bullets:
         supports: list[RequirementSupport] = []
         for requirement, row in best_rows.get(bullet, {}).items():
-            label = coverage.get(requirement, "missing")
+            # Raw score, not rounded: the preserve/strengthen threshold
+            # must bucket exactly like _summarize_alignment does for the
+            # matched/underrepresented/missing chips.
+            score = scores.get(requirement, 0.0)
             action = actions_by_requirement.get(requirement)
             assessment = (
                 RequirementAssessment(
@@ -105,10 +104,7 @@ def build_refinement_plans(
                     requirement=requirement,
                     alignment=row.alignment,
                     exact_match=row.exact_match,
-                    coverage=label,
-                    disposition=(
-                        "preserve" if label == "matched" else "strengthen"
-                    ),
+                    requirement_score=score,
                     assessment=assessment,
                     also_supported_by=[
                         other
@@ -125,12 +121,12 @@ def build_refinement_plans(
                 preserve_requirements=[
                     item.requirement
                     for item in supports
-                    if item.disposition == "preserve"
+                    if item.requirement_score >= MATCHED_ALIGNMENT_THRESHOLD
                 ],
                 strengthen_requirements=[
                     item.requirement
                     for item in supports
-                    if item.disposition == "strengthen"
+                    if item.requirement_score < MATCHED_ALIGNMENT_THRESHOLD
                 ],
             )
         )

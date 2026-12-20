@@ -1135,18 +1135,16 @@ def write_resume_evidence(
     )
 
 
-def _summarize_alignment(
+def requirement_scores(
     alignment_evidence: list[AlignmentEvidence],
-) -> tuple[list[str], list[str], list[str], float]:
-    """Summarize semantic evidence without falling back to token extraction.
+) -> dict[str, float]:
+    """C3 score per requirement: ``mean(covered slots) * coverage**alpha``.
 
-    A requirement's score is the mean best alignment across its *covered*
-    sub-requirements (those with cited evidence), discounted by
-    ``coverage ** COVERAGE_ALPHA`` where coverage is the fraction of its
-    sub-requirements that are covered. A placeholder row (no cited
-    evidence) contributes to the coverage denominator only; a requirement
-    with zero covered sub-requirements scores ``0.0``. The overall score
-    is the mean of those requirement scores.
+    The score behind ``AnalysisResult.alignment_score`` (its mean) and
+    behind the ``matched``/``underrepresented``/``missing`` labels (the
+    0.70/0.45 thresholds applied to these values). A placeholder row
+    (no cited evidence) contributes to the coverage denominator only; a
+    requirement with zero covered sub-requirements scores ``0.0``.
 
     Phase 5.1, task 3: junk KeyBERT hooks are blacklisted before slots
     are built, so this denominator only ever counts competency-bearing
@@ -1172,7 +1170,7 @@ def _summarize_alignment(
             (sub_requirement, alignment)
         )
 
-    best_alignment_by_requirement: dict[str, float] = {}
+    scores: dict[str, float] = {}
     for requirement, slots in slots_by_requirement.items():
         covered_scores = [
             alignment
@@ -1180,13 +1178,25 @@ def _summarize_alignment(
             if (requirement, sub_requirement) in covered_slots
         ]
         if not covered_scores:
-            best_alignment_by_requirement[requirement] = 0.0
+            scores[requirement] = 0.0
             continue
         coverage = len(covered_scores) / len(slots)
         covered_mean = sum(covered_scores) / len(covered_scores)
-        best_alignment_by_requirement[requirement] = (
-            covered_mean * coverage**COVERAGE_ALPHA
-        )
+        scores[requirement] = covered_mean * coverage**COVERAGE_ALPHA
+    return scores
+
+
+def _summarize_alignment(
+    alignment_evidence: list[AlignmentEvidence],
+) -> tuple[list[str], list[str], list[str], float]:
+    """Summarize semantic evidence without falling back to token extraction.
+
+    Buckets the per-requirement C3 scores (``requirement_scores``) at the
+    0.70/0.45 thresholds and averages them into the overall alignment
+    score. Pure arithmetic — the labels are rounded scores, never a
+    semantic judgment.
+    """
+    best_alignment_by_requirement = requirement_scores(alignment_evidence)
 
     matched = {
         requirement

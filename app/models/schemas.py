@@ -93,19 +93,20 @@ class RequirementSupport(BaseModel):
 
     Planning only — records how strongly the bullet backs the
     requirement and what a future rewrite should do about it.
-    ``disposition`` is decided by the deterministic C3 verdict alone
-    (``matched`` → ``preserve``, otherwise ``strengthen``); the
-    independent LLM verdict overlays it in ``assessment`` without
-    changing the disposition.
+    ``requirement_score`` is the deterministic C3 score for the
+    requirement (the same arithmetic as ``AnalysisResult.alignment_score``,
+    per requirement); the plan-level ``preserve_requirements`` /
+    ``strengthen_requirements`` lists are derived from it by the 0.70
+    threshold. The independent LLM verdict overlays in ``assessment``
+    without changing the score or the lists.
     """
 
     requirement: str
     # Best retrieval cosine across this bullet's rows for the requirement.
     alignment: float
     exact_match: bool
-    # Deterministic C3 coverage verdict for the requirement.
-    coverage: Literal["matched", "underrepresented", "missing"]
-    disposition: Literal["preserve", "strengthen"]
+    # Deterministic C3 score for the requirement (0..1).
+    requirement_score: float
     assessment: RequirementAssessment | None = None
     # Other resume bullets backing the same requirement.
     also_supported_by: list[str] = Field(default_factory=list)
