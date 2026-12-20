@@ -9,13 +9,13 @@ Read this file for what is true *today*.
 
 ---
 
-## Immediate next steps — Phase 5.2
+## Immediate next steps — Phase 6 (frontend)
 
 **Phase 0, 1, 2, 2.5, 3 are complete and committed. Phase 4R (the pivot below)
 is complete and committed (`ca24756`, `1e0bdfd`). Phase 5 (`cd2df8b`),
-Phase 5.1 (`3229bed`) and Phase 5.5 (refinement planning layer, committed
-with this update) are complete and pushed — see *Phase 5*, *Phase 5.1* and
-*Phase 5.5* below.**
+Phase 5.1 (`3229bed`), Phase 5.5 (refinement planning) and Phase 5.2
+(refinement layer, committed with this update) are complete and pushed —
+see *Phase 5*, *Phase 5.1*, *Phase 5.5* and *Phase 5.2* below.**
 
 Phase 0 (`b014ec8`) unblocked the build. Phase 1 (`1ba0f94`, `68d999e`) fixed the
 resume evidence pool. Phase 2 rebuilt the alignment machine (per-source similarity
@@ -199,13 +199,14 @@ old all-slot mean.
 | API routes | `app/routes/analyze.py` |
 | Phase 5 action layer (OpenRouter) | `app/services/evaluation.py` |
 | Phase 5.5 refinement planning (bullet-centric inversion) | `app/services/planning.py` |
+| Phase 5.2 refinement layer (selection, rewrite, grounding validator) | `app/services/refinement.py` |
 | App + static serving | `app/main.py` |
 | Request/response models | `app/models/schemas.py` |
 | Frontend demo | `app/static/index.html`, `app/static/app.js`, `app/static/styles.css` |
-| Tests | `tests/test_analyze.py`, `tests/test_embeddings.py`, `tests/test_evaluation.py`, `tests/test_optimization.py`, `tests/test_planning.py`, `tests/test_requirements.py`, `tests/test_section_parsing.py` |
+| Tests | `tests/test_analyze.py`, `tests/test_embeddings.py`, `tests/test_evaluation.py`, `tests/test_optimization.py`, `tests/test_planning.py`, `tests/test_refinement.py`, `tests/test_requirements.py`, `tests/test_section_parsing.py` |
 | Job-description fixtures (ground truth) | `input/job_description_cases.json` |
 | Reference resume | `input/Bhuvan_Balagar_Resume-1.pdf` |
-| Analysis artefacts (git-ignored) | `output/alignment_evidence.json`, `output/resume_evidence.json`, `output/improvement_action_<case_id>.json`, `output/refinement_plan_<case_id>.json` |
+| Analysis artefacts (git-ignored) | `output/alignment_evidence.json`, `output/resume_evidence.json`, `output/improvement_action_<case_id>.json`, `output/refinement_plan_<case_id>.json`, `output/refinement_<case_id>.json` |
 | Environment spec | `environment.yml`, `requirements.txt` |
 | Environment bootstrap script | `scripts/setup_env.sh` |
 | Demo runner | `scripts/demo.py` |
@@ -245,12 +246,12 @@ old all-slot mean.
   against fixture ground truth at recall 1.000 / precision 1.000 for both groups;
   `parse_sections` hardened so bullet lines are never headings. Verified: demo 5/5
   non-zero (previously 4 of 5 at zero rows).
-- **85 tests pass** in the conda development environment (seven modules;
+- **95 tests pass** in the conda development environment (eight modules;
   `ruff check .` clean).
 - **The development environment is a conda env, not Docker.** See *Environment setup*.
   The Docker build is reserved for the final MVP (Phase 9).
-- The remaining substantive work is **Phase 5.2 onward** (refinement layer,
-  frontend, docs, polish) — see *Immediate next steps* at the top
+- The remaining substantive work is **Phase 6 onward** (frontend,
+  docs, polish) — see *Immediate next steps* at the top
   of this file. Phase 5 (the OpenRouter action layer), Phase 5.1 (soft-skill
   retrieval path + hook blacklist) and Phase 5.5 (refinement planning layer)
   are **implemented**. The R1
@@ -330,7 +331,7 @@ old all-slot mean.
 | `/health` | GET | — | `{"status": "ok"}` |
 | `/analyze` | POST | JSON `AnalyzeRequest` | implemented |
 | `/analyze-upload` | POST | multipart form (text and/or files) | implemented |
-| `/optimize` | POST | — | **planned** (Phase 5.2) |
+| `/optimize` | POST | multipart form (text and/or files), same as `/analyze-upload` | implemented (Phase 5.2 — returns `improvements` with rewritten bullets) |
 
 `AnalyzeRequest` = `resume_text`, `job_description_text`, optional `supplemental_text`.
 `AnalyzeResponse` = `{ analysis: AnalysisResult, improvements: ImprovementResult }`.
@@ -344,17 +345,19 @@ chips, KeyBERT phrases, domain entities, and a stub improvement summary.
 
 ### Tests
 
-Seven modules, 85 tests, covering the endpoint, upload ingestion, section parsing,
+Eight modules, 95 tests, covering the endpoint, upload ingestion, section parsing,
 heading/subheader preprocessing, embeddings, KeyBERT wiring, bullet joining, normalisation,
 alignment-machine retrieval (gates, floors, cap, education gate, dedup, soft-skill
 path, junk-hook blacklist), the Phase 5 action layer (mocked client), the Phase 5.5
 refinement planner (inversion, LLM-primary decisions with recorded C3
 fallback, candidate pools, unlinked-gap reporting, fail-soft overlay,
-artefact writer), a
+artefact writer), the Phase 5.2 refinement layer (selection pool
+filtering, grounding validator, mocked Stage A/B, keyless local parity,
+`/optimize` endpoint), a
 fixture-driven run over all five job descriptions, and the
 requirement extractor's recall/precision against that same fixture's ground truth.
 
-> All 85 tests pass as of the Phase 5.5 LLM-primary decision update
+> All 95 tests pass as of the Phase 5.2 refinement layer
 > (verified 2026-12-19); `ruff check .` clean.
 
 ---
@@ -870,12 +873,58 @@ run (slugified filename, same sanitisation as the action writer).
       education/placeholder exclusion, writer round-trip + filename
       sanitisation.
 
-### Phase 5.2 — LLM Refinement Layer (no API key required)
-- [ ] New `app/services/refinement.py` with a `RefinementProvider` interface.
-- [ ] `LocalGroundedProvider` — the default. Rewrites by promoting requirement terms
-      *already present* in the bullet. Adds no facts, so the no-hallucination rule
-      holds without any network access.
-- [ ] `POST /optimize` endpoint.
+### Phase 5.2 — LLM Refinement Layer — implemented (fail-soft)
+
+Rewrites resume bullets from the Phase 5.5 plan
+(`app/services/refinement.py` → `refine_bullets` /
+`write_refinement`, wired into `build_response(refine=True)`):
+
+- **`RefinementProvider` Protocol** — two stages: `select` (Stage A)
+  and `rewrite` (Stage B).
+- **`LLMRefinementProvider`** — used when `OPENROUTER_API_KEY` is set.
+  Stage A: **one call per case** — every strengthen opportunity with
+  its candidate pool (score, alignment, endorsement, prior reasoning)
+  → `SelectedRewrite[]`, at most one per opportunity, or `[]` (a valid
+  conclusion: no legitimate improvement exists). Stage B: **one call
+  per selected bullet** → `{rewritten, explanation}`. Strict JSON,
+  fail-soft like `evaluation.py` — an unparseable reply yields `[]` /
+  `kept original: unparseable LLM reply`.
+- **`LocalGroundedProvider`** — the keyless default: Stage A picks the
+  highest-`requirement_score` candidate per opportunity; Stage B never
+  changes text (promoting terms already present would be a no-op and
+  inventing anything is forbidden), recording the reason. No network.
+- **Deterministic grounding validator** — every rewritten bullet:
+  numbers, capitalised tokens and tool-like tokens must already appear
+  in the submitted resume (case-insensitive, `,`/`%` stripped;
+  sentence-initial capitalisation is grammar, not fact). A violation
+  keeps the original bullet and records
+  `"kept original: <reason>"` — grounding is enforced by code, not by
+  prompt. Selections are likewise gated deterministically: unknown
+  requirement or out-of-pool target → dropped, one per opportunity.
+- **Orchestrator output** — the full bullet list in resume order
+  (`{original, rewritten, changed, explanation}`); untouched bullets
+  appear with `changed: false`. Zero selections is a valid successful
+  result.
+- **`POST /optimize`** — same inputs as `/analyze-upload` (shared
+  `_resolve_uploads`), re-runs analysis → actions → plans →
+  refinement and returns `AnalyzeResponse` with
+  `improvements.rewritten_bullets` / `explanations` populated (one
+  entry per bullet). Fail-soft: no key → local provider, still 200.
+
+- [x] Schemas — `BulletRewrite`, `RefinementResult`.
+- [x] `app/services/refinement.py` — Protocol, `LLMRefinementProvider`
+      (Stage A/B prompts + strict-JSON parsing), `LocalGroundedProvider`,
+      `grounding_violation`, `refine_bullets`, `write_refinement`.
+- [x] Route wiring — `build_response(refine=True)` + `POST /optimize`,
+      shared upload resolution.
+- [x] Tests — `tests/test_refinement.py` (10): validator tokens/numbers,
+      pool filtering, violation → keep original, grounded → `changed`,
+      all-preserve → zero selections, keyless local parity, writer
+      round-trip + sanitisation, mocked Stage A/B two-call flow,
+      unparseable fail-soft, `/optimize` endpoint without a key.
+
+Artefact: **`output/refinement_<case_id>.json`** — written on every
+`/optimize` run.
 
 ### Phase 6 — Frontend (~3 h)
 

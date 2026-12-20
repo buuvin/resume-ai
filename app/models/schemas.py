@@ -170,6 +170,36 @@ class RefinementPlanResult(BaseModel):
     # resume bullet links to: visible as gaps, never rewrite targets.
     unlinked_gap_requirements: list[str] = Field(default_factory=list)
 
+class BulletRewrite(BaseModel):
+    """One bullet's Phase 5.2 refinement outcome.
+
+    The full list (every resume bullet, resume order) is produced on
+    each run: untouched bullets appear with ``changed: false`` and an
+    empty explanation, rejected rewrites keep the original text with
+    ``"kept original: <reason>"`` recorded.
+    """
+
+    original: str
+    rewritten: str
+    changed: bool
+    explanation: str = ""
+
+
+class RefinementResult(BaseModel):
+    """All Phase 5.2 rewrites for one analysis (artefact root).
+
+    ``selected_rewrites`` holds the Stage A assignment (which bullet
+    carries which strengthen opportunity); it may legitimately be empty
+    when no improvement is possible.
+    """
+
+    case_id: str = "adhoc"
+    # Which provider produced this result: "llm" or "local".
+    provider: str = "local"
+    rewrites: list[BulletRewrite] = Field(default_factory=list)
+    selected_rewrites: list[SelectedRewrite] = Field(default_factory=list)
+
+
 class AnalyzeResponse(BaseModel):
     analysis: AnalysisResult
     improvements: ImprovementResult

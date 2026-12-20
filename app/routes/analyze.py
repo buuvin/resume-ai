@@ -24,6 +24,7 @@ from app.services.evaluation import (
 )
 from app.services.ingestion import extract_upload_text
 from app.services.planning import build_refinement_plans, write_refinement_plans
+from app.services.refinement import refine_bullets, write_refinement
 from app.services.requirements import ExtractedRequirements, extract_requirements
 
 router = APIRouter()
@@ -33,6 +34,7 @@ def build_response(
     job_description_text: str,
     supplemental_text: str,
     case_id: str = "adhoc",
+    refine: bool = False,
 ):
     keyphrases = {}
     bullet_similarity = None
@@ -110,14 +112,13 @@ def build_response(
     # bullet-centric refinement plans (planning only — no rewriting).
     # Deterministic and always written, so the artefact exists with or
     # without an API key; the LLM assessment is an optional overlay.
-    write_refinement_plans(
-        build_refinement_plans(
-            analysis,
-            getattr(bullet_similarity, "resume_bullets", []),
-            actions,
-            case_id=case_id,
-        )
+    plans = build_refinement_plans(
+        analysis,
+        getattr(bullet_similarity, "resume_bullets", []),
+        actions,
+        case_id=case_id,
     )
+    write_refinement_plans(plans)
     if analysis.missing_skills:
         top_gap_list = ", ".join(analysis.missing_skills[:3])
         rewritten_summary = (
@@ -138,11 +139,30 @@ def build_response(
             "with an MLP or LLM-driven rewrite step.",
         ]
 
+    rewritten_bullets: list[str] = []
+    if refine:
+        # Phase 5.2 refinement layer: Stage A assigns each strengthen
+        # opportunity to a candidate bullet, Stage B rewrites it, and
+        # the grounding validator keeps the original on any violation.
+        # Fail-soft — no OPENROUTER_API_KEY means the local provider
+        # runs and every bullet stays unchanged; the artefact is always
+        # written. Zero selections is a valid successful result.
+        refinement = refine_bullets(
+            plans,
+            resume_text,
+            job_description_text[:600],
+            evidence_by_requirement=evidence_by_requirement,
+            case_id=case_id,
+        )
+        write_refinement(refinement)
+        rewritten_bullets = [entry.rewritten for entry in refinement.rewrites]
+        explanations = [entry.explanation for entry in refinement.rewrites]
+
     return AnalyzeResponse(
         analysis=analysis,
         improvements=ImprovementResult(
             rewritten_summary=rewritten_summary,
-            rewritten_bullets=[],
+            rewritten_bullets=rewritten_bullets,
             explanations=explanations,
             actions=actions,
         ),
@@ -159,16 +179,15 @@ def analyze(request: AnalyzeRequest):
     )
 
 
-@router.post("/analyze-upload", response_model=AnalyzeResponse)
-async def analyze_upload(
-    resume_text: str = Form(""),
-    job_description_text: str = Form(""),
-    supplemental_text: str = Form(""),
-    case_id: str = Form("adhoc"),
-    resume_file: UploadFile | None = File(None),
-    job_description_file: UploadFile | None = File(None),
-    supplemental_file: UploadFile | None = File(None),
-):
+async def _resolve_uploads(
+    resume_text: str,
+    job_description_text: str,
+    supplemental_text: str,
+    resume_file: UploadFile | None,
+    job_description_file: UploadFile | None,
+    supplemental_file: UploadFile | None,
+) -> tuple[str, str, str]:
+    """Overlay uploaded files onto the form text; 400/422 on bad input."""
     try:
         if resume_file:
             resume_text = await extract_upload_text(resume_file)
@@ -184,10 +203,68 @@ async def analyze_upload(
             status_code=422,
             detail="Resume and job description text or files are required.",
         )
-
-    return build_response(
+    return (
         resume_text.strip(),
         job_description_text.strip(),
         supplemental_text.strip(),
+    )
+
+
+@router.post("/analyze-upload", response_model=AnalyzeResponse)
+async def analyze_upload(
+    resume_text: str = Form(""),
+    job_description_text: str = Form(""),
+    supplemental_text: str = Form(""),
+    case_id: str = Form("adhoc"),
+    resume_file: UploadFile | None = File(None),
+    job_description_file: UploadFile | None = File(None),
+    supplemental_file: UploadFile | None = File(None),
+):
+    resume_text, job_description_text, supplemental_text = await _resolve_uploads(
+        resume_text,
+        job_description_text,
+        supplemental_text,
+        resume_file,
+        job_description_file,
+        supplemental_file,
+    )
+    return build_response(
+        resume_text,
+        job_description_text,
+        supplemental_text,
         case_id=case_id.strip() or "adhoc",
+    )
+
+
+@router.post("/optimize", response_model=AnalyzeResponse)
+async def optimize(
+    resume_text: str = Form(""),
+    job_description_text: str = Form(""),
+    supplemental_text: str = Form(""),
+    case_id: str = Form("adhoc"),
+    resume_file: UploadFile | None = File(None),
+    job_description_file: UploadFile | None = File(None),
+    supplemental_file: UploadFile | None = File(None),
+):
+    """Run analysis + actions + plans, then the Phase 5.2 refinement.
+
+    Same inputs as ``/analyze-upload``; returns the analysis with
+    ``improvements.rewritten_bullets`` / ``explanations`` populated
+    (one entry per resume bullet, resume order). Fail-soft: without an
+    API key the local provider runs and every bullet stays unchanged.
+    """
+    resume_text, job_description_text, supplemental_text = await _resolve_uploads(
+        resume_text,
+        job_description_text,
+        supplemental_text,
+        resume_file,
+        job_description_file,
+        supplemental_file,
+    )
+    return build_response(
+        resume_text,
+        job_description_text,
+        supplemental_text,
+        case_id=case_id.strip() or "adhoc",
+        refine=True,
     )
