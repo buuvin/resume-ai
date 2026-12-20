@@ -245,7 +245,7 @@ old all-slot mean.
   against fixture ground truth at recall 1.000 / precision 1.000 for both groups;
   `parse_sections` hardened so bullet lines are never headings. Verified: demo 5/5
   non-zero (previously 4 of 5 at zero rows).
-- **79 tests pass** in the conda development environment (seven modules;
+- **85 tests pass** in the conda development environment (seven modules;
   `ruff check .` clean).
 - **The development environment is a conda env, not Docker.** See *Environment setup*.
   The Docker build is reserved for the final MVP (Phase 9).
@@ -344,16 +344,18 @@ chips, KeyBERT phrases, domain entities, and a stub improvement summary.
 
 ### Tests
 
-Seven modules, 79 tests, covering the endpoint, upload ingestion, section parsing,
+Seven modules, 85 tests, covering the endpoint, upload ingestion, section parsing,
 heading/subheader preprocessing, embeddings, KeyBERT wiring, bullet joining, normalisation,
 alignment-machine retrieval (gates, floors, cap, education gate, dedup, soft-skill
 path, junk-hook blacklist), the Phase 5 action layer (mocked client), the Phase 5.5
-refinement planner (inversion, score-derived preserve/strengthen lists,
-fail-soft overlay, artefact writer), a
+refinement planner (inversion, LLM-primary decisions with recorded C3
+fallback, candidate pools, unlinked-gap reporting, fail-soft overlay,
+artefact writer), a
 fixture-driven run over all five job descriptions, and the
 requirement extractor's recall/precision against that same fixture's ground truth.
 
-> All 79 tests pass as of Phase 5.5 (verified 2026-12-09); `ruff check .` clean.
+> All 85 tests pass as of the Phase 5.5 LLM-primary decision update
+> (verified 2026-12-19); `ruff check .` clean.
 
 ---
 
@@ -810,18 +812,32 @@ Inverts the requirement → evidence relationship into bullet-centric plans
   (`evidence=""`) never link.
 - **Best row per (bullet, requirement)** with a tie-break preferring the
   exact row, so `exact_match` survives a 1.0 tie.
-- **C3 contributes a number, not a label:** each support carries
-  `requirement_score` (the raw C3 score). The plan-level
-  `preserve_requirements` / `strengthen_requirements` lists are derived
-  from it — `≥ 0.70` → `preserve` (a rewrite must not weaken it),
-  otherwise `strengthen` (rewrite target) — bucketed exactly like the
-  `matched/under/missing` chips. The LLM verdict overlays in `assessment`
-  (`coverage`, `recommended_action`, `reasoning`, `bullet_endorsed`) and
-  **never changes the score or the lists** — the two verdicts stay
-  independent, as elsewhere in the project. `coverage` is now the LLM's
-  field alone; no two keys in the artefact compete for the word.
-- **Fail-soft:** without an API key the plans are identical with
-  `assessment: null` everywhere — the artefact needs no key.
+- **Decision logic — LLM primary, C3 explicit fallback:** each support
+  carries `decision` (`preserve`/`strengthen`) plus `decision_source`.
+  With an assessment the LLM decides: `matched` → `preserve` (even when
+  C3 is weak), `underrepresented`/`missing` → `strengthen` (even when
+  C3 is strong — a linked bullet is a *candidate*, not proof). Without
+  an assessment (fail-soft, no key) the C3 0.70 threshold decides and
+  `decision_source="c3"` records the fallback explicitly. C3 stays a
+  diagnostic: `requirement_score` is carried unchanged and
+  `signals_disagree` flags every C3-bucket/LLM-coverage mismatch —
+  debug information only, never a review trigger. Whether a rewrite may
+  introduce new information is **not** encoded here; Phase 5.2 must
+  enforce evidence-grounded rewriting universally.
+- **Candidates, not mandates:** `strengthen_requirements` lists
+  improvement opportunities; `candidate_bullets` is a *pool* of linked
+  bullets that could address them (this bullet + `also_supported_by`) —
+  never a list of mandatory rewrite targets. `selected_rewrites` stays
+  empty in 5.5; Phase 5.2 selects at most one candidate per
+  opportunity, or **no bullet at all** when no legitimate improvement
+  exists.
+- **Unlinked gaps stay visible:** requirements judged `missing` (LLM
+  primary, C3 bucket under fallback) with no linked bullet anywhere are
+  listed in `unlinked_gap_requirements` on the result root — visible as
+  gaps, never automatic rewrite targets.
+- **Fail-soft:** without an API key the plans are written with
+  `assessment: null` and every decision sourced from C3 — the artefact
+  needs no key.
 - **Every resume bullet gets a plan.** Bullets supporting nothing get
   empty `preserve`/`strengthen` lists (future remove/reword candidates);
   `also_supported_by` records the other bullets backing each requirement,
@@ -830,22 +846,27 @@ Inverts the requirement → evidence relationship into bullet-centric plans
   with scoring being required-only.
 
 Schema additions (additive only, `app/models/schemas.py`):
-`RequirementAssessment`, `RequirementSupport`, `RefinementPlan`,
-`RefinementPlanResult`.
+`RequirementAssessment`, `RequirementSupport` (`decision`,
+`decision_source`, `signals_disagree`), `SelectedRewrite`,
+`RefinementPlan` (`candidate_bullets`, `selected_rewrites`),
+`RefinementPlanResult` (`unlinked_gap_requirements`).
 
 Artefact: **`output/refinement_plan_<case_id>.json`** — written on every
 run (slugified filename, same sanitisation as the action writer).
 
 - [x] Schemas — `RequirementAssessment`, `RequirementSupport`,
-      `RefinementPlan`, `RefinementPlanResult`.
+      `SelectedRewrite`, `RefinementPlan`, `RefinementPlanResult`.
 - [x] `app/services/planning.py` — `build_refinement_plans` (inversion,
-      score-derived preserve/strengthen lists, LLM overlay, fail-soft)
-      + `write_refinement_plans`.
+      LLM-primary `_decide` with recorded C3 fallback, disagreement
+      flag, candidate pools, unlinked-gap collection) +
+      `write_refinement_plans`.
 - [x] Route wiring in `build_response` — plans built after the action
       layer, always written, `AnalyzeResponse` unchanged.
-- [x] Tests — `tests/test_planning.py` (6): inversion/dedup + exact
-      tie-break, C3 score → preserve/strengthen rule, LLM overlay never
-      overrides the lists + fail-soft parity, unlinked bullets,
+- [x] Tests — `tests/test_planning.py` (12): inversion/dedup + exact
+      tie-break, LLM-matched beats weak C3, LLM-underrepresented beats
+      strong C3, linked-missing as candidate (both C3 variants), C3
+      fallback with explicit source, agreement flag, candidate pool,
+      unlinked gaps (LLM + C3 fallback), unlinked bullets,
       education/placeholder exclusion, writer round-trip + filename
       sanitisation.
 

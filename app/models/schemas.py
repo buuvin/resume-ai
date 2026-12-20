@@ -91,33 +91,59 @@ class RequirementAssessment(BaseModel):
 class RequirementSupport(BaseModel):
     """One resume bullet's support for one requirement (Phase 5.5).
 
-    Planning only — records how strongly the bullet backs the
-    requirement and what a future rewrite should do about it.
-    ``requirement_score`` is the deterministic C3 score for the
-    requirement (the same arithmetic as ``AnalysisResult.alignment_score``,
-    per requirement); the plan-level ``preserve_requirements`` /
-    ``strengthen_requirements`` lists are derived from it by the 0.70
-    threshold. The independent LLM verdict overlays in ``assessment``
-    without changing the score or the lists.
+    Planning only. The LLM assessment is the primary signal for the
+    plan ``decision`` (``matched`` → ``preserve``, otherwise
+    ``strengthen``); when no assessment exists the deterministic C3
+    score decides and ``decision_source`` records that the decision
+    came from C3 rather than the LLM. ``requirement_score`` (C3) and
+    ``assessment`` (LLM) are both kept so the two signals stay
+    inspectable — ``signals_disagree`` flags every override.
     """
 
     requirement: str
     # Best retrieval cosine across this bullet's rows for the requirement.
     alignment: float
     exact_match: bool
-    # Deterministic C3 score for the requirement (0..1).
+    # Deterministic C3 score for the requirement (0..1) — diagnostic.
     requirement_score: float
+    # LLM-primary plan decision; C3 only decides when assessment is None.
+    decision: Literal["preserve", "strengthen"]
+    # Which signal drove ``decision`` (explicit C3-fallback record).
+    decision_source: Literal["llm", "c3"]
+    # True when the C3 bucket of requirement_score differs from the
+    # LLM's coverage verdict. Diagnostic only — the decision still
+    # follows the LLM; no manual review is implied.
+    signals_disagree: bool = False
     assessment: RequirementAssessment | None = None
     # Other resume bullets backing the same requirement.
     also_supported_by: list[str] = Field(default_factory=list)
+
+
+class SelectedRewrite(BaseModel):
+    """A Phase 5.2 decision recorded on a plan (empty in Phase 5.5).
+
+    Phase 5.2 evaluates the candidate bullets for each strengthen
+    opportunity (improvement potential, existing coverage, preservation
+    risk) and may select no bullet at all when no legitimate
+    improvement is possible — in which case no entry is written.
+    """
+
+    requirement: str
+    target_bullet: str
+    rationale: str = ""
 
 
 class RefinementPlan(BaseModel):
     """A bullet-centric refinement plan (Phase 5.5).
 
     The sole input to the future LLM rewrite stage: a rewrite must not
-    weaken anything in ``preserve_requirements`` and should strengthen
-    where listed. No rewritten text is produced by this phase.
+    weaken anything in ``preserve_requirements`` and may address
+    ``strengthen_requirements`` — opportunities, not instructions.
+    ``candidate_bullets`` is a pool of linked bullets that could address
+    those opportunities, never a list of mandatory rewrite targets;
+    ``selected_rewrites`` stays empty until Phase 5.2 picks at most one
+    candidate per opportunity (or none). No rewritten text is produced
+    by this phase.
     """
 
     bullet: str
@@ -128,6 +154,11 @@ class RefinementPlan(BaseModel):
     )
     preserve_requirements: list[str] = Field(default_factory=list)
     strengthen_requirements: list[str] = Field(default_factory=list)
+    # Candidate pool: this bullet plus every other bullet linked to a
+    # strengthen opportunity; empty when there are no opportunities.
+    candidate_bullets: list[str] = Field(default_factory=list)
+    # Populated by Phase 5.2; always empty in Phase 5.5.
+    selected_rewrites: list[SelectedRewrite] = Field(default_factory=list)
 
 
 class RefinementPlanResult(BaseModel):
@@ -135,6 +166,9 @@ class RefinementPlanResult(BaseModel):
 
     case_id: str = "adhoc"
     plans: list[RefinementPlan] = Field(default_factory=list)
+    # Requirements judged "missing" (LLM primary, C3 fallback) that no
+    # resume bullet links to: visible as gaps, never rewrite targets.
+    unlinked_gap_requirements: list[str] = Field(default_factory=list)
 
 class AnalyzeResponse(BaseModel):
     analysis: AnalysisResult

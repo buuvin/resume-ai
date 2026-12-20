@@ -43,6 +43,21 @@ def _analysis(rows: list[AlignmentEvidence]) -> AnalysisResult:
     )
 
 
+def _action(
+    requirement: str,
+    coverage: str,
+    recommended_action: str,
+    supporting_evidence: list[str] | None = None,
+) -> ImprovementAction:
+    return ImprovementAction(
+        requirement=requirement,
+        coverage=coverage,  # type: ignore[arg-type]
+        reasoning="test",
+        recommended_action=recommended_action,  # type: ignore[arg-type]
+        supporting_evidence=supporting_evidence or [],
+    )
+
+
 def test_plans_invert_rows_to_the_best_row_per_requirement():
     # Three rows for one (bullet, requirement): the best alignment wins
     # and the exact 1.0 row survives the tie-break.
@@ -75,9 +90,79 @@ def test_plans_invert_rows_to_the_best_row_per_requirement():
     ]
 
 
-def test_preserve_and_strengthen_follow_the_c3_score():
-    # One covered slot per requirement, so the C3 score equals the best
-    # row's alignment: 0.9 >= 0.70 -> preserve, else strengthen.
+def test_llm_matched_wins_over_a_weak_c3_score():
+    # C3 says missing (0.30), LLM says matched -> preserve, LLM source,
+    # disagreement flagged for debugging.
+    rows = [_row("Req", "Bullet", 0.3)]
+    result = build_refinement_plans(
+        _analysis(rows),
+        ["Bullet"],
+        actions=[_action("Req", "matched", "reinforce", ["Bullet"])],
+    )
+
+    plan = result.plans[0]
+    support = plan.supported_requirements[0]
+    assert support.decision == "preserve"
+    assert support.decision_source == "llm"
+    assert support.signals_disagree is True
+    assert support.requirement_score == 0.3  # C3 diagnostic untouched
+    assert plan.preserve_requirements == ["Req"]
+    assert plan.strengthen_requirements == []
+    assert plan.candidate_bullets == []
+
+
+def test_llm_underrepresented_wins_over_a_strong_c3_score():
+    # C3 says matched (0.80), LLM says underrepresented -> strengthen,
+    # disagreement flagged.
+    rows = [_row("Req", "Bullet", 0.8)]
+    result = build_refinement_plans(
+        _analysis(rows),
+        ["Bullet"],
+        actions=[_action("Req", "underrepresented", "strengthen")],
+    )
+
+    plan = result.plans[0]
+    support = plan.supported_requirements[0]
+    assert support.decision == "strengthen"
+    assert support.decision_source == "llm"
+    assert support.signals_disagree is True
+    assert support.requirement_score == 0.8
+    assert plan.preserve_requirements == []
+    assert plan.strengthen_requirements == ["Req"]
+    assert plan.candidate_bullets == ["Bullet"]
+
+
+def test_llm_missing_with_a_linked_bullet_is_a_strengthen_candidate():
+    # A linked bullet is a candidate regardless of the C3 score: both
+    # the C3-strong (0.80) and C3-weak (0.20) variants strengthen.
+    rows = [
+        _row("Strong C3 gap", "Bullet A", 0.8),
+        _row("Weak C3 gap", "Bullet B", 0.2),
+    ]
+    result = build_refinement_plans(
+        _analysis(rows),
+        ["Bullet A", "Bullet B"],
+        actions=[
+            _action("Strong C3 gap", "missing", "add_evidence"),
+            _action("Weak C3 gap", "missing", "add_evidence"),
+        ],
+    )
+
+    by_bullet = {plan.bullet: plan for plan in result.plans}
+    strong = by_bullet["Bullet A"].supported_requirements[0]
+    weak = by_bullet["Bullet B"].supported_requirements[0]
+    assert strong.decision == "strengthen"
+    assert strong.signals_disagree is True  # c3=matched vs llm=missing
+    assert weak.decision == "strengthen"
+    assert weak.signals_disagree is False  # c3=missing agrees
+    # Linked gaps are candidates in the plan, never unlinked gaps.
+    assert by_bullet["Bullet A"].strengthen_requirements == ["Strong C3 gap"]
+    assert result.unlinked_gap_requirements == []
+
+
+def test_c3_fallback_when_no_assessment_exists():
+    # No actions at all -> every decision comes from C3, explicitly
+    # recorded as source "c3"; lists bucket at the 0.70 threshold.
     rows = [
         _row("A strong", "Bullet", 0.9),
         _row("B weak", "Bullet", 0.6),
@@ -91,65 +176,120 @@ def test_preserve_and_strengthen_follow_the_c3_score():
     by_requirement = {
         item.requirement: item for item in plan.supported_requirements
     }
-    assert by_requirement["A strong"].requirement_score == 0.9
-    assert by_requirement["B weak"].requirement_score == 0.6
-    assert by_requirement["C none"].requirement_score == 0.3
+    for item in by_requirement.values():
+        assert item.decision_source == "c3"
+        assert item.assessment is None
+        assert item.signals_disagree is False
+    assert by_requirement["A strong"].decision == "preserve"
+    assert by_requirement["B weak"].decision == "strengthen"
+    assert by_requirement["C none"].decision == "strengthen"
+    # Candidate pool: own bullet first, no other bullets link here.
+    assert plan.candidate_bullets == ["Bullet"]
 
 
-def test_assessment_overlays_without_changing_the_lists():
-    # Best row 0.6 -> C3 score 0.6 < 0.70 -> strengthen.
+def test_signals_agree_sets_no_disagreement_flag():
+    # "Agree matched": one covered slot at 0.9 -> C3 matched bucket.
+    # "Agree under": one slot (both rows share the sub_requirement),
+    # best 0.6, covered -> C3 underrepresented bucket.
     rows = [
-        _row("Req", "Bullet A", 0.5),
-        _row("Req", "Bullet B", 0.6),
+        _row("Agree matched", "Bullet", 0.9),
+        _row("Agree under", "Bullet", 0.6),
+        _row("Agree under", "", 0.0),
     ]
-    analysis = _analysis(rows)
-    # The LLM disagrees with C3 (says matched/reinforce): the plan's
-    # lists must stay score-driven — strengthen.
-    actions = [
-        ImprovementAction(
-            requirement="Req",
-            coverage="matched",
-            reasoning="solid",
-            recommended_action="reinforce",
-            supporting_evidence=["Bullet B"],
-        )
-    ]
-
-    with_actions = build_refinement_plans(
-        analysis, ["Bullet A", "Bullet B"], actions
-    )
-    by_bullet = {plan.bullet: plan for plan in with_actions.plans}
-    support_a = by_bullet["Bullet A"].supported_requirements[0]
-    support_b = by_bullet["Bullet B"].supported_requirements[0]
-
-    assert support_a.assessment is not None
-    assert support_a.assessment.coverage == "matched"
-    assert support_a.assessment.bullet_endorsed is False
-    assert support_b.assessment is not None
-    assert support_b.assessment.bullet_endorsed is True
-    assert support_a.requirement_score == 0.6
-    assert support_b.requirement_score == 0.6
-    assert all(
-        plan.preserve_requirements == [] for plan in with_actions.plans
-    )
-    assert all(
-        plan.strengthen_requirements == ["Req"] for plan in with_actions.plans
+    result = build_refinement_plans(
+        _analysis(rows),
+        ["Bullet"],
+        actions=[
+            _action("Agree matched", "matched", "reinforce"),
+            _action("Agree under", "underrepresented", "strengthen"),
+        ],
     )
 
-    # Fail-soft: no actions at all -> identical plans, assessments None.
-    without_actions = build_refinement_plans(analysis, ["Bullet A", "Bullet B"])
-    assert [
-        (plan.bullet, plan.preserve_requirements, plan.strengthen_requirements)
-        for plan in without_actions.plans
-    ] == [
-        (plan.bullet, plan.preserve_requirements, plan.strengthen_requirements)
-        for plan in with_actions.plans
+    by_requirement = {
+        item.requirement: item
+        for item in result.plans[0].supported_requirements
+    }
+    # 0.6 * 0.5^0.3 ~= 0.50 -> underrepresented bucket -> agrees.
+    assert by_requirement["Agree matched"].signals_disagree is False
+    assert by_requirement["Agree under"].signals_disagree is False
+    assert by_requirement["Agree under"].decision == "strengthen"
+
+
+def test_candidate_bullets_pool_includes_other_linked_bullets():
+    # One strengthen opportunity linked by two bullets: both appear in
+    # each plan's candidate pool (pool, not mandatory targets).
+    rows = [
+        _row("Gap", "Bullet A", 0.5),
+        _row("Gap", "Bullet B", 0.7),
+        _row("Solid", "Bullet A", 0.9),
     ]
-    assert all(
-        item.assessment is None
-        for plan in without_actions.plans
-        for item in plan.supported_requirements
+    result = build_refinement_plans(
+        _analysis(rows),
+        ["Bullet A", "Bullet B"],
+        actions=[
+            _action("Gap", "underrepresented", "strengthen"),
+            _action("Solid", "matched", "reinforce"),
+        ],
     )
+
+    by_bullet = {plan.bullet: plan for plan in result.plans}
+    plan_a = by_bullet["Bullet A"]
+    assert plan_a.strengthen_requirements == ["Gap"]
+    assert plan_a.preserve_requirements == ["Solid"]
+    assert plan_a.candidate_bullets == ["Bullet A", "Bullet B"]
+    plan_b = by_bullet["Bullet B"]
+    assert plan_b.candidate_bullets == ["Bullet B", "Bullet A"]
+    # Candidate pool only — Phase 5.2 decides; nothing selected here.
+    assert plan_a.selected_rewrites == []
+    assert plan_b.selected_rewrites == []
+
+
+def test_unlinked_gap_requirements_are_visible_but_never_targets():
+    # "Orphan" has rows but none link to a bullet (education line) and
+    # the LLM judges it missing -> reported at result level.
+    # "No rows" appears only via the action list.
+    # "Covered elsewhere" is unlinked but matched -> not a gap.
+    rows = [
+        _row("Orphan", "B.S. CS, Chapman University", 1.0, exact=True),
+        _row("Covered elsewhere", "B.S. CS, Chapman University", 1.0),
+        _row("Linked gap", "Real bullet", 0.4),
+    ]
+    result = build_refinement_plans(
+        _analysis(rows),
+        ["Real bullet"],
+        actions=[
+            _action("Orphan", "missing", "add_evidence"),
+            _action("No rows", "missing", "add_evidence"),
+            _action("Covered elsewhere", "matched", "reinforce"),
+            _action("Linked gap", "missing", "add_evidence"),
+        ],
+    )
+
+    assert result.unlinked_gap_requirements == ["Orphan", "No rows"]
+    # The linked gap stays a per-bullet candidate, not an unlinked gap.
+    plan = result.plans[0]
+    assert plan.strengthen_requirements == ["Linked gap"]
+    # Gaps never appear in any plan's rewrite lists.
+    all_preserved = {
+        req for p in result.plans for req in p.preserve_requirements
+    }
+    all_strengthened = {
+        req for p in result.plans for req in p.strengthen_requirements
+    }
+    assert "Orphan" not in all_preserved | all_strengthened
+    assert "No rows" not in all_preserved | all_strengthened
+
+
+def test_unlinked_gaps_use_c3_buckets_without_actions():
+    # Fail-soft: no actions -> gap verdicts come from the C3 bucket.
+    rows = [
+        _row("Weak orphan", "Education line, not a bullet", 0.3),
+        _row("Strong orphan", "Education line, not a bullet", 0.9),
+    ]
+    result = build_refinement_plans(_analysis(rows), ["Real bullet"])
+
+    assert result.unlinked_gap_requirements == ["Weak orphan"]
+    assert result.plans[0].supported_requirements == []
 
 
 def test_unlinked_bullet_still_gets_an_empty_plan():
@@ -161,6 +301,7 @@ def test_unlinked_bullet_still_gets_an_empty_plan():
     assert plan.supported_requirements == []
     assert plan.preserve_requirements == []
     assert plan.strengthen_requirements == []
+    assert plan.candidate_bullets == []
 
 
 def test_education_lines_and_placeholders_never_become_links():
@@ -178,9 +319,19 @@ def test_education_lines_and_placeholders_never_become_links():
 
 
 def test_write_refinement_plans_slugifies_and_round_trips(tmp_path):
+    rows = [
+        _row("Keep", "Bullet", 0.9),
+        _row("Fix", "Bullet", 0.5),
+        _row("Orphan gap", "Not a bullet", 0.2),
+    ]
     result = build_refinement_plans(
-        _analysis([_row("Req", "Bullet", 0.9)]),
+        _analysis(rows),
         ["Bullet"],
+        actions=[
+            _action("Keep", "matched", "reinforce"),
+            _action("Fix", "underrepresented", "strengthen"),
+            _action("Orphan gap", "missing", "add_evidence"),
+        ],
         case_id="data_scientist_altera",
     )
     path = write_refinement_plans(result, output_dir=tmp_path)
@@ -189,7 +340,15 @@ def test_write_refinement_plans_slugifies_and_round_trips(tmp_path):
     payload = json.loads(path.read_text(encoding="utf-8"))
     assert payload["case_id"] == "data_scientist_altera"
     assert payload["plans"][0]["bullet"] == "Bullet"
-    assert payload["plans"][0]["preserve_requirements"] == ["Req"]
+    assert payload["plans"][0]["preserve_requirements"] == ["Keep"]
+    assert payload["plans"][0]["strengthen_requirements"] == ["Fix"]
+    assert payload["plans"][0]["candidate_bullets"] == ["Bullet"]
+    assert payload["plans"][0]["selected_rewrites"] == []
+    support = payload["plans"][0]["supported_requirements"][0]
+    assert support["decision"] == "preserve"
+    assert support["decision_source"] == "llm"
+    assert support["signals_disagree"] is False
+    assert payload["unlinked_gap_requirements"] == ["Orphan gap"]
     assert RefinementPlanResult.model_validate(payload) == result
 
     # Path separators in the case_id can never escape output_dir.
